@@ -1,5 +1,6 @@
 /* SOMA FMOD Ex adapter. Steam Audio supplies HRTF only: authored attenuation,
    occlusion, reverb, event automation and non-positional audio remain FMOD-owned. */
+#ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <math.h>
@@ -9,6 +10,25 @@
 #include "../reference/fmod_dsp.h"
 #include "../reference/steamaudio/include/phonon.h"
 #include "../reference/steamaudio/include/phonon_version.h"
+#define S26_AUDIO_EXPORT __declspec(dllexport)
+#define S26_ATOMIC_EXCHANGE(p, v) InterlockedExchange((p), (v))
+#define S26_ATOMIC_LOAD(p) InterlockedCompareExchange((p), 0, 0)
+#define S26_ATOMIC_INC(p) InterlockedIncrement((p))
+typedef HMODULE S26PhononHandle;
+#else
+#include <dlfcn.h>
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include "../linux/audio_deps_linux.h"
+#define S26_AUDIO_EXPORT __attribute__((visibility("default")))
+typedef int LONG;
+#define S26_ATOMIC_EXCHANGE(p, v) __atomic_exchange_n((p), (v), __ATOMIC_SEQ_CST)
+#define S26_ATOMIC_LOAD(p) __atomic_load_n((p), __ATOMIC_SEQ_CST)
+#define S26_ATOMIC_INC(p) __atomic_add_fetch((p), 1, __ATOMIC_SEQ_CST)
+typedef void* S26PhononHandle;
+#endif
 #define FMOD_FUNCTIONS(X) \
  X(System_GetVersion) X(System_GetSoftwareFormat) X(System_GetChannel) X(System_LockDSP) X(System_UnlockDSP) \
  X(System_CreateDSP) X(Channel_IsPlaying) X(Channel_IsVirtual) X(Channel_GetCurrentSound) X(Channel_GetMode) \
@@ -36,7 +56,7 @@ typedef struct Voice {
 } Voice;
 static Voice* voices[VOICES];
 static IPLContext context;static IPLHRTF hrtf;static IPLAudioSettings audio;
-static FMOD_SYSTEM* owner;static HMODULE phonon;static int ready,attempted,cursor;
+static FMOD_SYSTEM* owner;static S26PhononHandle phonon;static int ready,attempted,cursor;
 /* Cache expensive initialization failure for this exact mixer format. A format
    change, explicit disable, or system shutdown permits another attempt. */
 static FMOD_SYSTEM* failedSystem;static int failedRate,failedOutputs;
@@ -44,8 +64,8 @@ static volatile LONG activeCount,unsupportedCount;
 /* Remember unsupported layouts for this playback, without retry allocation. */
 static struct {FMOD_CHANNEL* channel;FMOD_SOUND* sound;} rejected[1000];
 static float finite_sample(float v){return isfinite(v)?v:0;}
-static void store_float(volatile LONG* p,float x){LONG bits;memcpy(&bits,&x,4);InterlockedExchange(p,bits);}
-static float load_float(volatile LONG* p){LONG bits=InterlockedCompareExchange(p,0,0);float x;memcpy(&x,&bits,4);return x;}
+static void store_float(volatile LONG* p,float x){LONG bits;memcpy(&bits,&x,4);S26_ATOMIC_EXCHANGE(p,bits);}
+static float load_float(volatile LONG* p){LONG bits=S26_ATOMIC_LOAD(p);float x;memcpy(&x,&bits,4);return x;}
 static void dry_copy(const float* in,float* out,unsigned length,int ni,int no){
     for(unsigned i=0;i<length;++i)for(int c=0;c<no;++c)out[i*(unsigned)no+(unsigned)c]=ni>0?finite_sample(in[i*(unsigned)ni+(unsigned)(c<ni?c:0)]):0;
 }
@@ -56,7 +76,7 @@ static FMOD_RESULT F_CALLBACK read_voice(FMOD_DSP_STATE* state,float* in,float* 
 #ifdef S26S_AUDIO_TEST
     if(v)++v->calls;
 #endif
-    if(!v||(ni!=1&&ni!=2)||no!=2){if(v)InterlockedExchange(&v->unsupported,1+ni*16+no);dry_copy(in,out,length,ni,no);return FMOD_OK;}
+    if(!v||(ni!=1&&ni!=2)||no!=2){if(v)S26_ATOMIC_EXCHANGE(&v->unsupported,1+ni*16+no);dry_copy(in,out,length,ni,no);return FMOD_OK;}
     IPLBinauralEffectParams params={0};
     params.direction.x=load_float(&v->direction[0]);params.direction.y=load_float(&v->direction[1]);params.direction.z=load_float(&v->direction[2]);
     float n=sqrtf(params.direction.x*params.direction.x+params.direction.y*params.direction.y+params.direction.z*params.direction.z);
@@ -97,6 +117,7 @@ static void remove_voice(int i){
     if(v->effect)a_BinauralEffectRelease(&v->effect);free(v);
 }
 static int load_apis(void){
+#ifdef _WIN32
     HMODULE fmod=GetModuleHandleA("fmodex64.dll");if(!fmod)return 0;
     #define LOAD_F(n) f_##n=(__typeof__(f_##n))(void*)GetProcAddress(fmod,"FMOD_"#n);if(!f_##n)return 0;
     FMOD_FUNCTIONS(LOAD_F)
@@ -108,6 +129,41 @@ static int load_apis(void){
     phonon=LoadLibraryExA(path,0,LOAD_WITH_ALTERED_SEARCH_PATH);if(!phonon)return 0;
     #define LOAD_I(n) a_##n=(__typeof__(a_##n))(void*)GetProcAddress(phonon,"ipl"#n);if(!a_##n)return 0;
     IPL_FUNCTIONS(LOAD_I)
+#else
+    void* fmod=dlopen("libfmodex64-4.44.62.so",RTLD_NOW|RTLD_NOLOAD);
+    #define LOAD_F(n) f_##n=(__typeof__(f_##n))dlsym(fmod?fmod:RTLD_DEFAULT,"FMOD_"#n);if(!f_##n)return 0;
+    FMOD_FUNCTIONS(LOAD_F)
+    GROUP_FUNCTIONS(LOAD_F)
+    const char* envLib=getenv("HPL3VR_PHONON_LIB");
+    const char* assetsDir=getenv("HPL3VR_ASSETS_DIR");
+    char assetLib[1024]={0}, assetSubLib[1024]={0}, selfLib[1024]={0};
+    if(assetsDir&&assetsDir[0]){
+        snprintf(assetLib,sizeof(assetLib),"%s/libphonon.so",assetsDir);
+        snprintf(assetSubLib,sizeof(assetSubLib),"%s/vr_audio_s/libphonon.so",assetsDir);
+    }
+    Dl_info dli;
+    if(dladdr((void*)&load_apis,&dli)&&dli.dli_fname){
+        const char* sl=strrchr(dli.dli_fname,'/');
+        if(sl&&(size_t)(sl-dli.dli_fname)+16<sizeof(selfLib)){
+            size_t len=(size_t)(sl-dli.dli_fname);
+            memcpy(selfLib,dli.dli_fname,len);
+            strcpy(selfLib+len,"/libphonon.so");
+        }
+    }
+    const char* candidates[]={
+        (envLib&&envLib[0])?envLib:0,
+        selfLib[0]?selfLib:0,
+        assetSubLib[0]?assetSubLib:0,
+        assetLib[0]?assetLib:0,
+        "libphonon.so"
+    };
+    for(size_t i=0;i<sizeof(candidates)/sizeof(candidates[0])&&!phonon;++i){
+        if(candidates[i])phonon=dlopen(candidates[i],RTLD_NOW|RTLD_LOCAL);
+    }
+    if(!phonon)return 0;
+    #define LOAD_I(n) a_##n=(__typeof__(a_##n))dlsym(phonon,"ipl"#n);if(!a_##n)return 0;
+    IPL_FUNCTIONS(LOAD_I)
+#endif
     return 1;
 }
 static int initialize(FMOD_SYSTEM* system){
@@ -121,7 +177,11 @@ static int initialize(FMOD_SYSTEM* system){
         if(failedSystem==system&&failedRate==rate&&failedOutputs==outputs)return 0;
         failedSystem=system;failedRate=rate;failedOutputs=outputs;
         IPLContextSettings settings={0};settings.version=STEAMAUDIO_VERSION;settings.simdLevel=IPL_SIMDLEVEL_SSE2;
-        if(a_ContextCreate(&settings,&context)!=IPL_STATUS_SUCCESS)return 0;
+        if(a_ContextCreate(&settings,&context)!=IPL_STATUS_SUCCESS){
+            /* Accept Steam Audio 4.8.0 libraries when headers target 4.8.1. */
+            settings.version=0x040800u;
+            if(a_ContextCreate(&settings,&context)!=IPL_STATUS_SUCCESS)return 0;
+        }
         audio.samplingRate=rate;audio.frameSize=BLOCK;
         IPLHRTFSettings hs={0};hs.type=IPL_HRTFTYPE_DEFAULT;hs.volume=1;hs.normType=IPL_HRTFNORMTYPE_RMS;
         if(a_HRTFCreate(context,&audio,&hs,&hrtf)!=IPL_STATUS_SUCCESS){a_ContextRelease(&context);return 0;}
@@ -134,7 +194,7 @@ static int detach_all(FMOD_SYSTEM* system){
     if(owner!=system)return 1;
     if(f_System_LockDSP(system)!=FMOD_OK)return 0;
     for(int i=0;i<VOICES;++i)remove_voice(i);
-    f_System_UnlockDSP(system);InterlockedExchange(&activeCount,0);return 1;
+    f_System_UnlockDSP(system);S26_ATOMIC_EXCHANGE(&activeCount,0);return 1;
 }
 static void direction(Voice* v,const FMOD_VECTOR* pos,const float head[12]){
     float delta[3]={pos->x-head[0],pos->y-head[1],pos->z-head[2]};
@@ -142,7 +202,7 @@ static void direction(Voice* v,const FMOD_VECTOR* pos,const float head[12]){
 }
 /* Called on SOMA's audio-update/game thread. A bounded 128-channel discovery
    slice complements immediate maintenance of the maximum 64 owned voices. */
-__declspec(dllexport) int S26AudioTick(FMOD_SYSTEM* system,const float head[12],int enabled){
+S26_AUDIO_EXPORT int S26AudioTick(FMOD_SYSTEM* system,const float head[12],int enabled){
     if(!system)return 0;
     if(!enabled){if(failedSystem==system)failedSystem=0;return detach_all(system)?0:-2;}
     if(!head||!initialize(system)){detach_all(system);return -1;}
@@ -150,8 +210,8 @@ __declspec(dllexport) int S26AudioTick(FMOD_SYSTEM* system,const float head[12],
     if(f_System_LockDSP(system)!=FMOD_OK)return -2;
     int count=0;
     for(int i=0;i<VOICES;++i){Voice* v=voices[i];if(!v)continue;FMOD_BOOL playing=0,virt=0;FMOD_SOUND* sound=0;FMOD_VECTOR pos;FMOD_CHANNELGROUP* group=0;
-        if(InterlockedCompareExchange(&v->unsupported,0,0)||f_Channel_IsPlaying(v->channel,&playing)!=FMOD_OK||!playing||f_Channel_IsVirtual(v->channel,&virt)!=FMOD_OK||virt||f_Channel_GetCurrentSound(v->channel,&sound)!=FMOD_OK||sound!=v->sound||f_Channel_GetChannelGroup(v->channel,&group)!=FMOD_OK||group!=v->group||f_Channel_Get3DAttributes(v->channel,&pos,0)!=FMOD_OK){
-            if(v->unsupported){InterlockedIncrement(&unsupportedCount);rejected[v->channelId].channel=v->channel;rejected[v->channelId].sound=v->sound;}remove_voice(i);continue;
+        if(S26_ATOMIC_LOAD(&v->unsupported)||f_Channel_IsPlaying(v->channel,&playing)!=FMOD_OK||!playing||f_Channel_IsVirtual(v->channel,&virt)!=FMOD_OK||virt||f_Channel_GetCurrentSound(v->channel,&sound)!=FMOD_OK||sound!=v->sound||f_Channel_GetChannelGroup(v->channel,&group)!=FMOD_OK||group!=v->group||f_Channel_Get3DAttributes(v->channel,&pos,0)!=FMOD_OK){
+            if(v->unsupported){S26_ATOMIC_INC(&unsupportedCount);rejected[v->channelId].channel=v->channel;rejected[v->channelId].sound=v->sound;}remove_voice(i);continue;
         }direction(v,&pos,head);++count;
     }
     for(int scan=0;scan<128&&count<VOICES;++scan){
@@ -174,10 +234,10 @@ __declspec(dllexport) int S26AudioTick(FMOD_SYSTEM* system,const float head[12],
            f_DSP_SetActive(v->dsp,1)!=FMOD_OK||f_Channel_SetChannelGroup(channel,v->group)!=FMOD_OK){remove_voice(slot);continue;}
         ++count;
     }
-    f_System_UnlockDSP(system);InterlockedExchange(&activeCount,count);return count;
+    f_System_UnlockDSP(system);S26_ATOMIC_EXCHANGE(&activeCount,count);return count;
 }
 /* Caller invokes before the original FMOD system release. */
-__declspec(dllexport) void S26AudioEnd(FMOD_SYSTEM* system){
+S26_AUDIO_EXPORT void S26AudioEnd(FMOD_SYSTEM* system){
     if(failedSystem==system)failedSystem=0;
     if(owner!=system)return;
     /* On a failed mixer lock, retain effect dependencies rather than freeing
@@ -185,4 +245,4 @@ __declspec(dllexport) void S26AudioEnd(FMOD_SYSTEM* system){
     if(!detach_all(system))return;
     if(hrtf)a_HRTFRelease(&hrtf);if(context)a_ContextRelease(&context);owner=0;cursor=0;memset(rejected,0,sizeof(rejected));
 }
-__declspec(dllexport) int S26AudioStatus(void){return (int)InterlockedCompareExchange(&activeCount,0,0);}
+S26_AUDIO_EXPORT int S26AudioStatus(void){return (int)S26_ATOMIC_LOAD(&activeCount);}

@@ -61,15 +61,36 @@ bool Session::LoadLoader() {
     }
     xrGetInstanceProcAddr_(XR_NULL_HANDLE, "xrCreateInstance",
                            (PFN_xrVoidFunction*)&pCreateInstance);
+    xrGetInstanceProcAddr_(XR_NULL_HANDLE, "xrEnumerateInstanceExtensionProperties",
+                           (PFN_xrVoidFunction*)&pEnumInstanceExts);
     return pCreateInstance != nullptr;
 }
 
 bool Session::CreateInstanceAndSystem() {
-    const char* exts[] = { XR_KHR_OPENGL_ENABLE_EXTENSION_NAME };
+    const char* exts[2] = { XR_KHR_OPENGL_ENABLE_EXTENSION_NAME, nullptr };
+    uint32_t extCount = 1;
+
+    // Enable XR_EXT_hand_tracking if advertised by the runtime (e.g. SteamVR + Steam Frame).
+    if (pEnumInstanceExts) {
+        uint32_t avail = 0;
+        if (XR_SUCCEEDED(pEnumInstanceExts(nullptr, 0, &avail, nullptr)) && avail > 0 && avail < 256) {
+            XrExtensionProperties props[256]{};
+            for (uint32_t i = 0; i < avail; ++i) props[i].type = XR_TYPE_EXTENSION_PROPERTIES;
+            if (XR_SUCCEEDED(pEnumInstanceExts(nullptr, avail, &avail, props))) {
+                for (uint32_t i = 0; i < avail; ++i) {
+                    if (std::strcmp(props[i].extensionName, XR_EXT_HAND_TRACKING_EXTENSION_NAME) == 0) {
+                        exts[extCount++] = XR_EXT_HAND_TRACKING_EXTENSION_NAME;
+                        mHandTrackingEnabled = true;
+                        break;
+                    }
+                }
+            }
+        }
+    }
 
     XrInstanceCreateInfo ici{};
     ici.type = XR_TYPE_INSTANCE_CREATE_INFO;
-    ici.enabledExtensionCount = 1;
+    ici.enabledExtensionCount = extCount;
     ici.enabledExtensionNames = exts;
     std::strcpy(ici.applicationInfo.applicationName, "hpl3vr");
     std::strcpy(ici.applicationInfo.engineName, "HPL3");
@@ -78,6 +99,7 @@ bool Session::CreateInstanceAndSystem() {
     ici.applicationInfo.apiVersion = XR_MAKE_VERSION(1, 0, 0);
 
     if (!Check(pCreateInstance(&ici, &mInstance), "xrCreateInstance")) return false;
+    if (mHandTrackingEnabled) Say("  enabled extension: %s", XR_EXT_HAND_TRACKING_EXTENSION_NAME);
 
     auto R = [&](const char* n, void** out) {
         xrGetInstanceProcAddr_(mInstance, n, (PFN_xrVoidFunction*)out);
@@ -117,6 +139,14 @@ bool Session::CreateInstanceAndSystem() {
     R("xrGetActionStateVector2f",            (void**)&pGetActionStateVector2f);
     R("xrCreateActionSpace",                 (void**)&pCreateActionSpace);
     R("xrLocateSpace",                       (void**)&pLocateSpace);
+    if (mHandTrackingEnabled) {
+        R("xrCreateHandTrackerEXT",          (void**)&pCreateHandTracker);
+        R("xrDestroyHandTrackerEXT",         (void**)&pDestroyHandTracker);
+        R("xrLocateHandJointsEXT",           (void**)&pLocateHandJoints);
+        if (!pCreateHandTracker || !pDestroyHandTracker || !pLocateHandJoints) {
+            mHandTrackingEnabled = false;
+        }
+    }
 
     XrSystemGetInfo sgi{};
     sgi.type = XR_TYPE_SYSTEM_GET_INFO;
@@ -339,6 +369,8 @@ bool Session::CreateActions() {
     if (!mkAct("stick_r",   "Right Stick",   XR_ACTION_TYPE_BOOLEAN_INPUT,  &mActStickR)) return false;
     if (!mkAct("hand_l",    "Left Hand",     XR_ACTION_TYPE_POSE_INPUT,     &mActHandPose[0])) return false;
     if (!mkAct("hand_r",    "Right Hand",    XR_ACTION_TYPE_POSE_INPUT,     &mActHandPose[1])) return false;
+    if (!mkAct("aim_l",     "Left Aim",      XR_ACTION_TYPE_POSE_INPUT,     &mActAimPose[0]))  return false;
+    if (!mkAct("aim_r",     "Right Aim",     XR_ACTION_TYPE_POSE_INPUT,     &mActAimPose[1]))  return false;
 
     auto pathOf = [&](const char* s) -> XrPath {
         XrPath p = XR_NULL_PATH;
@@ -375,6 +407,8 @@ bool Session::CreateActions() {
             { mActStickR,      pathOf("/user/hand/right/input/thumbstick/click") },
             { mActHandPose[0], pathOf("/user/hand/left/input/grip/pose") },
             { mActHandPose[1], pathOf("/user/hand/right/input/grip/pose") },
+            { mActAimPose[0],  pathOf("/user/hand/left/input/aim/pose") },
+            { mActAimPose[1],  pathOf("/user/hand/right/input/aim/pose") },
         };
         suggest("/interaction_profiles/oculus/touch_controller",
                 binds, (uint32_t)(sizeof(binds) / sizeof(binds[0])));
@@ -397,6 +431,8 @@ bool Session::CreateActions() {
             { mActStickR,      pathOf("/user/hand/right/input/thumbstick/click") },
             { mActHandPose[0], pathOf("/user/hand/left/input/grip/pose") },
             { mActHandPose[1], pathOf("/user/hand/right/input/grip/pose") },
+            { mActAimPose[0],  pathOf("/user/hand/left/input/aim/pose") },
+            { mActAimPose[1],  pathOf("/user/hand/right/input/aim/pose") },
         };
         suggest("/interaction_profiles/valve/index_controller",
                 binds, (uint32_t)(sizeof(binds) / sizeof(binds[0])));
@@ -409,6 +445,8 @@ bool Session::CreateActions() {
             { mActMenu,        pathOf("/user/hand/left/input/menu/click") },
             { mActHandPose[0], pathOf("/user/hand/left/input/grip/pose") },
             { mActHandPose[1], pathOf("/user/hand/right/input/grip/pose") },
+            { mActAimPose[0],  pathOf("/user/hand/left/input/aim/pose") },
+            { mActAimPose[1],  pathOf("/user/hand/right/input/aim/pose") },
         };
         suggest("/interaction_profiles/khr/simple_controller",
                 binds, (uint32_t)(sizeof(binds) / sizeof(binds[0])));
@@ -428,12 +466,105 @@ bool Session::CreateActions() {
             sp.action = mActHandPose[i];
             sp.subactionPath = XR_NULL_PATH;
             sp.poseInActionSpace.orientation.w = 1.0f;
-            Check(pCreateActionSpace(mSession, &sp, &mHandSpace[i]), "xrCreateActionSpace");
+            Check(pCreateActionSpace(mSession, &sp, &mHandSpace[i]), "xrCreateActionSpace(grip)");
+
+            sp.action = mActAimPose[i];
+            Check(pCreateActionSpace(mSession, &sp, &mAimSpace[i]), "xrCreateActionSpace(aim)");
+        }
+    }
+
+    if (mHandTrackingEnabled && pCreateHandTracker) {
+        for (int i = 0; i < 2; ++i) {
+            XrHandTrackerCreateInfoEXT ci{};
+            ci.type = XR_TYPE_HAND_TRACKER_CREATE_INFO_EXT;
+            ci.hand = (i == 0) ? XR_HAND_LEFT_EXT : XR_HAND_RIGHT_EXT;
+            ci.handJointSet = XR_HAND_JOINT_SET_DEFAULT_EXT;
+            XrResult r = pCreateHandTracker(mSession, &ci, &mHandTracker[i]);
+            Say("  XR_EXT_hand_tracking hand %d -> %s (%d)",
+                i, XR_SUCCEEDED(r) ? "ready" : "unavailable", (int)r);
+            if (XR_FAILED(r)) mHandTracker[i] = XR_NULL_HANDLE;
         }
     }
 
     mActionsAttached = true;
-    Say("  OpenXR controller actions + hand pose spaces attached");
+    Say("  OpenXR controller actions + grip/aim pose spaces attached");
+    return true;
+}
+
+// Anatomical flexion-plane curl retargeting matching source/frame_curl_di.inc.
+static bool ComputeFrameCurl(const XrHandJointLocationEXT joints[26], int hand, int finger, float& outCurl) {
+    auto posOf = [&](int j, float p[3]) -> bool {
+        if ((joints[j].locationFlags & XR_SPACE_LOCATION_POSITION_VALID_BIT) == 0) return false;
+        p[0] = joints[j].pose.position.x;
+        p[1] = joints[j].pose.position.y;
+        p[2] = joints[j].pose.position.z;
+        for (int k = 0; k < 3; ++k) if (!std::isfinite(p[k]) || std::fabs(p[k]) >= 1000.0f) return false;
+        return true;
+    };
+    auto dot3 = [](const float a[3], const float b[3]) { return a[0]*b[0] + a[1]*b[1] + a[2]*b[2]; };
+    auto cross3 = [](const float a[3], const float b[3], float o[3]) {
+        o[0] = a[1]*b[2] - a[2]*b[1];
+        o[1] = a[2]*b[0] - a[0]*b[2];
+        o[2] = a[0]*b[1] - a[1]*b[0];
+    };
+    auto unit3 = [&](float v[3]) -> bool {
+        float l = std::sqrt(dot3(v, v));
+        if (!(l > 1e-6f)) return false;
+        v[0] /= l; v[1] /= l; v[2] /= l;
+        return true;
+    };
+    auto clamp01 = [](float x) { return x < 0.0f ? 0.0f : (x > 1.0f ? 1.0f : x); };
+
+    if (finger == 0) {
+        auto bend = [&](int a, int b, int c, float& ang) -> bool {
+            float pa[3], pb[3], pc[3];
+            if (!posOf(a, pa) || !posOf(b, pb) || !posOf(c, pc)) return false;
+            float u[3] = {pb[0]-pa[0], pb[1]-pa[1], pb[2]-pa[2]};
+            float v[3] = {pc[0]-pb[0], pc[1]-pb[1], pc[2]-pb[2]};
+            float nu = dot3(u, u), nv = dot3(v, v);
+            if (!(nu > 1e-6f && nu < 0.04f && nv > 1e-6f && nv < 0.04f)) return false;
+            float cs = std::max(-1.0f, std::min(1.0f, dot3(u, v) / std::sqrt(nu * nv)));
+            ang = std::atan2(std::sqrt(std::max(0.0f, 1.0f - cs * cs)), cs);
+            return ang >= 0.0f && ang < 3.15f;
+        };
+        float a = 0.0f, b = 0.0f;
+        if (!bend(2, 3, 4, a) || !bend(3, 4, 5, b)) return false;
+        outCurl = 0.55f * clamp01((a + b - 0.566961826f) / (2.065302268f - 0.566961826f));
+        return true;
+    }
+
+    static const float kOpen[4]   = {0.12683541f, 0.11057418f, 0.23616299f, 0.20579153f};
+    static const float kClosed[4] = {4.82845678f, 4.96191741f, 4.85911875f, 4.38118567f};
+    float wrist[3], idx[3], mid[3], lit[3], lat[3], fwd[3], nrm[3], axis[3];
+    if (!posOf(1, wrist) || !posOf(7, idx) || !posOf(12, mid) || !posOf(22, lit)) return false;
+    for (int k = 0; k < 3; ++k) { lat[k] = idx[k] - lit[k]; fwd[k] = mid[k] - wrist[k]; }
+    cross3(fwd, lat, nrm);
+    if (!unit3(nrm)) return false;
+
+    float p[5][3];
+    int start = 6 + (finger - 1) * 5;
+    for (int d = 0; d < 5; ++d) if (!posOf(start + d, p[d])) return false;
+    for (int k = 0; k < 3; ++k) fwd[k] = p[1][k] - p[0][k];
+    if (!unit3(fwd)) return false;
+    cross3(fwd, nrm, axis);
+    if (!unit3(axis)) return false;
+
+    float sum = 0.0f;
+    for (int d = 1; d < 4; ++d) {
+        float u[3], v[3], cr[3];
+        for (int k = 0; k < 3; ++k) { u[k] = p[d][k] - p[d-1][k]; v[k] = p[d+1][k] - p[d][k]; }
+        float nu = dot3(u, u), nv = dot3(v, v);
+        if (!(nu > 1e-6f && nu < 0.04f && nv > 1e-6f && nv < 0.04f)) return false;
+        float du = dot3(u, axis), dv = dot3(v, axis);
+        for (int k = 0; k < 3; ++k) { u[k] -= du * axis[k]; v[k] -= dv * axis[k]; }
+        if (dot3(u, u) < nu * 0.01f || dot3(v, v) < nv * 0.01f) return false;
+        if (!unit3(u) || !unit3(v)) return false;
+        cross3(u, v, cr);
+        float a = std::atan2(dot3(cr, axis), dot3(u, v));
+        if (!(a >= -3.142f && a <= 3.142f)) return false;
+        sum += hand ? -a : a;
+    }
+    outCurl = clamp01((sum - kOpen[finger - 1]) / (kClosed[finger - 1] - kOpen[finger - 1]));
     return true;
 }
 
@@ -502,16 +633,48 @@ void Session::SyncInput() {
     mInput.stickR   = getBool(mActStickR);
 
     if (pLocateSpace && mFrameState.predictedDisplayTime > 0) {
+        const XrSpaceLocationFlags need =
+            XR_SPACE_LOCATION_POSITION_VALID_BIT | XR_SPACE_LOCATION_ORIENTATION_VALID_BIT;
         for (int i = 0; i < 2; ++i) {
-            if (!mHandSpace[i]) continue;
-            XrSpaceLocation loc{};
-            loc.type = XR_TYPE_SPACE_LOCATION;
-            if (XR_SUCCEEDED(pLocateSpace(mHandSpace[i], mSpace, mFrameState.predictedDisplayTime, &loc))) {
-                const XrSpaceLocationFlags need =
-                    XR_SPACE_LOCATION_POSITION_VALID_BIT | XR_SPACE_LOCATION_ORIENTATION_VALID_BIT;
-                if ((loc.locationFlags & need) == need) {
+            if (mHandSpace[i]) {
+                XrSpaceLocation loc{};
+                loc.type = XR_TYPE_SPACE_LOCATION;
+                if (XR_SUCCEEDED(pLocateSpace(mHandSpace[i], mSpace, mFrameState.predictedDisplayTime, &loc)) &&
+                    (loc.locationFlags & need) == need) {
                     mInput.handValid[i] = true;
                     mInput.handPose[i]  = loc.pose;
+                }
+            }
+            if (mAimSpace[i]) {
+                XrSpaceLocation loc{};
+                loc.type = XR_TYPE_SPACE_LOCATION;
+                if (XR_SUCCEEDED(pLocateSpace(mAimSpace[i], mSpace, mFrameState.predictedDisplayTime, &loc)) &&
+                    (loc.locationFlags & need) == need) {
+                    mInput.aimValid[i] = true;
+                    mInput.aimPose[i]  = loc.pose;
+                }
+            }
+            if (mHandTracker[i] && pLocateHandJoints) {
+                XrHandJointLocationEXT joints[XR_HAND_JOINT_COUNT_EXT]{};
+                XrHandJointLocationsEXT out{};
+                out.type = XR_TYPE_HAND_JOINT_LOCATIONS_EXT;
+                out.jointCount = XR_HAND_JOINT_COUNT_EXT;
+                out.jointLocations = joints;
+                XrHandJointsLocateInfoEXT li{};
+                li.type = XR_TYPE_HAND_JOINTS_LOCATE_INFO_EXT;
+                li.baseSpace = mSpace;
+                li.time = mFrameState.predictedDisplayTime;
+                if (XR_SUCCEEDED(pLocateHandJoints(mHandTracker[i], &li, &out)) &&
+                    out.isActive && out.jointCount == XR_HAND_JOINT_COUNT_EXT) {
+                    int okCount = 0;
+                    for (int f = 0; f < 5; ++f) {
+                        float c = 0.0f;
+                        if (ComputeFrameCurl(joints, i, f, c)) {
+                            mInput.fingerCurl[i][f] = c;
+                            ++okCount;
+                        }
+                    }
+                    if (okCount == 5) mInput.fingerValid[i] = true;
                 }
             }
         }
@@ -747,6 +910,10 @@ void Session::Shutdown() {
     for (int i = 0; i < 2; ++i) {
         if (mHandSpace[i] && pDestroySpace) pDestroySpace(mHandSpace[i]);
         mHandSpace[i] = XR_NULL_HANDLE;
+        if (mAimSpace[i] && pDestroySpace) pDestroySpace(mAimSpace[i]);
+        mAimSpace[i] = XR_NULL_HANDLE;
+        if (mHandTracker[i] && pDestroyHandTracker) pDestroyHandTracker(mHandTracker[i]);
+        mHandTracker[i] = XR_NULL_HANDLE;
     }
     if (mActionSet && pDestroyActionSet) pDestroyActionSet(mActionSet);
     mActionSet = XR_NULL_HANDLE;

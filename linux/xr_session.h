@@ -29,6 +29,10 @@ struct InputState {
     bool  menu = false, stickL = false, stickR = false;
     bool    handValid[2] = {false, false};
     XrPosef handPose[2]{};
+    bool    aimValid[2] = {false, false};
+    XrPosef aimPose[2]{};
+    bool    fingerValid[2] = {false, false};
+    float   fingerCurl[2][5] = {}; // 0=thumb .. 4=pinky (0..1, thumb 0..0.55)
 };
 
 struct Swap {
@@ -129,9 +133,19 @@ private:
     XrAction    mActStickL = XR_NULL_HANDLE, mActStickR = XR_NULL_HANDLE;
     XrAction    mActHandPose[2] = {XR_NULL_HANDLE, XR_NULL_HANDLE};
     XrSpace     mHandSpace[2]   = {XR_NULL_HANDLE, XR_NULL_HANDLE};
+    XrAction    mActAimPose[2]  = {XR_NULL_HANDLE, XR_NULL_HANDLE};
+    XrSpace     mAimSpace[2]    = {XR_NULL_HANDLE, XR_NULL_HANDLE};
     bool        mActionsAttached = false;
 
+    // Optional XR_EXT_hand_tracking support
+    bool                       mHandTrackingEnabled = false;
+    XrHandTrackerEXT           mHandTracker[2] = {XR_NULL_HANDLE, XR_NULL_HANDLE};
+    PFN_xrCreateHandTrackerEXT pCreateHandTracker = nullptr;
+    PFN_xrDestroyHandTrackerEXT pDestroyHandTracker = nullptr;
+    PFN_xrLocateHandJointsEXT  pLocateHandJoints = nullptr;
+
     PFN_xrGetInstanceProcAddr             xrGetInstanceProcAddr_ = nullptr;
+    PFN_xrEnumerateInstanceExtensionProperties pEnumInstanceExts = nullptr;
     PFN_xrCreateInstance                  pCreateInstance = nullptr;
     PFN_xrDestroyInstance                 pDestroyInstance = nullptr;
     PFN_xrGetSystem                       pGetSystem = nullptr;
