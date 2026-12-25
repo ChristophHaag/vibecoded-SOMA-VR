@@ -1,0 +1,98 @@
+# SOMA VR — Native Linux Port (WIP / Milestone 1)
+
+Native `LD_PRELOAD` OpenXR VR mod (`libhpl3vr.so`) for the Linux build of SOMA (`Soma.bin.x86_64` / `Soma_NoSteam.bin.x86_64`).
+
+## Prerequisites
+
+- Native Linux installation of SOMA (`Soma.bin.x86_64` or `Soma_NoSteam.bin.x86_64`)
+- Working OpenXR runtime with `XR_KHR_opengl_enable` (tested with SteamVR on Linux via GLX)
+- Build dependencies:
+  - `g++` (C++17) & `make`
+  - OpenXR headers + loader (`openxr`, `libopenxr_loader.so.1`)
+  - OpenGL / GLX / X11 development headers (`libGL`, `libGLX`, `libX11`)
+  - SDL2 development headers (`/usr/include/SDL2/SDL.h` — not linked directly; SOMA's bundled `libSDL2-2.0.so.0` is used at runtime)
+  - Capstone disassembler library (`capstone`, `-lcapstone`) for x86_64 inline hooking
+
+On Arch Linux:
+```bash
+sudo pacman -S openxr capstone sdl2 libglvnd libx11
+```
+
+## Build
+
+```bash
+make -C linux
+```
+
+This produces `linux/libhpl3vr.so`.
+
+## Run
+
+Use the helper launch script:
+
+```bash
+./linux/run_soma_vr.sh
+```
+
+Or run manually from your SOMA install directory:
+
+```bash
+cd /path/to/SOMA
+XR_RUNTIME_JSON=/path/to/openxr_runtime.json \
+HPL3VR_ASSETS_DIR=/path/to/SOMA-VR/runtime \
+LD_PRELOAD=/path/to/SOMA-VR/linux/libhpl3vr.so \
+  ./Soma_NoSteam.bin.x86_64
+```
+
+### Environment Variables
+
+| Variable | Default | Description |
+|---|---|---|
+| `SOMA_DIR` | `/mnt/ssd4tb/haagch/SteamLibrary/steamapps/common/SOMA` | SOMA installation directory (`run_soma_vr.sh`) |
+| `SOMA_BIN` | `./Soma_NoSteam.bin.x86_64` | Binary to launch (`./Soma.bin.x86_64` for Steam build) |
+| `XR_RUNTIME_JSON` | `/home/chris/.local/share/Steam/steamapps/common/SteamVR/steamxr_linux64.json` | Active OpenXR runtime manifest |
+| `HPL3VR_ASSETS_DIR` | `<repo>/runtime` | Directory containing `hand_left.bin`, `hand_right.bin`, `hand_skin.tex` |
+| `HPL3VR_LOG` | `/tmp/hpl3vr_linux.log` | Mod diagnostic log path |
+| `HPL3VR_TURN_SPEED` | `38.0` | Right-thumbstick smooth turn sensitivity |
+| `HPL3VR_SBS` | `0` | Set to `1` for desktop side-by-side stereo fallback when OpenXR is unavailable |
+| `HPL3VR_NO_XR` | `0` | Set to `1` to disable OpenXR initialization (for local hook testing) |
+
+## Controls (OpenXR Controllers)
+
+Suggested bindings cover `/interaction_profiles/oculus/touch_controller` (also mapped by SteamVR for Valve Steam Frame controllers), `/interaction_profiles/valve/index_controller`, and `/interaction_profiles/khr/simple_controller`.
+
+- **Menus (floating head-tracked 16:9 quad)**:
+  - Left or Right Thumbstick: move cursor
+  - Right Trigger or A: left-click
+  - Left Trigger: right-click
+  - B or Menu: Escape
+  - L3 + R3 (click both thumbsticks): recenter menu quad & standing origin
+- **In-game**:
+  - Left Thumbstick: move (WASD, HMD gaze-oriented)
+  - Right Thumbstick X: smooth turn
+  - Right Trigger: interact / grab (LMB); hold + Right Stick X/Y drags doors, drawers, and valves
+  - Left Trigger: throw / cancel (RMB)
+  - Left Grip or L3: sprint (Left Shift)
+  - Right Grip: E
+  - A: jump (Space)
+  - B or R3: crouch (C)
+  - X: flashlight (F)
+  - Y: inventory / journal (Tab)
+  - Menu: pause (Escape)
+  - L3 + R3: recenter VR origin
+
+## Current Status & Known Limitations
+
+**Working (Milestone 1):**
+- OpenXR GLX session (`XrGraphicsBindingOpenGLXlibKHR`), swapchains, and frame loop
+- True stereo double-rendering via `hpl::cScene::RenderViewport` (full 3D scene, post-processing, 3D GUI, and 2D HUD) with direct asymmetric FOV crop into full-density eye swapchains
+- 6DOF head tracking (orientation + translation) with horizon lock
+- Head-tracked floating 16:9 `XrCompositionLayerQuad` for intro screens, main menu, and pause menu
+- Renders even when the desktop window is unfocused (`GetWindowHasInputFocus`, `SDL_GetMouseFocus`, `SDL_GetKeyboardFocus`)
+- OpenXR controller input for menus and gameplay + tracked 3D textured VR hands (`hand_left.bin`, `hand_right.bin`, `hand_skin.tex`) rendered with scene depth
+
+**Not yet ported (next milestones):**
+- Interaction currently uses vanilla SOMA's gaze crosshair rather than hand-anchored ray/touch and physical Newton grabbing (`NewtonBodyAddForce` / `NewtonBodyGetMatrix`)
+- Hand mesh grip rotation needs fine-tuning for Steam Frame controllers and skinned finger curl (`hand_*.skin`) is not yet wired up
+- The `runtime/` AngelScript content overlay and GCC 4.8 COW `std::string` script bridge from `source/s26n.c` are not yet integrated
+- Steam Audio spatialization (`libphonon.so`) and headset-native internal render resolution override are not yet added

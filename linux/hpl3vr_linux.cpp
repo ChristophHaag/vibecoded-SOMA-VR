@@ -1,0 +1,1139 @@
+#include "inline_hook.h"
+#include "vr_hands.h"
+#include "xr_session.h"
+
+#include <SDL2/SDL.h>
+#include <algorithm>
+#include <atomic>
+#include <cmath>
+#include <cstdarg>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <ctime>
+#include <deque>
+#include <dlfcn.h>
+#include <mutex>
+
+// ------------------------------------------------------------------ logging
+static std::mutex g_logMutex;
+static FILE* g_logFile = nullptr;
+static double g_t0 = 0.0;
+static bool g_isSomaProcess = false;
+
+static double NowSec() {
+    struct timespec ts{};
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    double t = (double)ts.tv_sec + (double)ts.tv_nsec * 1e-9;
+    if (g_t0 == 0.0) g_t0 = t;
+    return t - g_t0;
+}
+
+static void Log(const char* fmt, ...) {
+    if (!g_isSomaProcess) return;
+    std::lock_guard<std::mutex> lk(g_logMutex);
+    if (!g_logFile) {
+        const char* path = getenv("HPL3VR_LOG");
+        if (!path || !path[0]) path = "/tmp/hpl3vr_linux.log";
+        g_logFile = fopen(path, "w");
+    }
+    char buf[1024];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(buf, sizeof(buf), fmt, ap);
+    va_end(ap);
+
+    double dt = NowSec();
+    if (g_logFile) {
+        fprintf(g_logFile, "[%7.3f] %s\n", dt, buf);
+        fflush(g_logFile);
+    }
+    fprintf(stderr, "[hpl3vr %7.3f] %s\n", dt, buf);
+}
+
+// ------------------------------------------------------- Linux HPL3 offsets
+// Verified from disassembly of unstripped Soma_NoSteam.bin.x86_64 (GCC 4.8).
+namespace off {
+    // hpl::cCamera
+    constexpr ptrdiff_t kCamPos          = 0x00c; // cVector3f mvPosition
+    constexpr ptrdiff_t kCamFov          = 0x024; // float mfFOV (radians)
+    constexpr ptrdiff_t kCamAspect       = 0x028; // float mfAspect
+    constexpr ptrdiff_t kCamPitch           = 0x040; // float mfPitch
+    constexpr ptrdiff_t kCamYaw             = 0x044; // float mfYaw
+    constexpr ptrdiff_t kCamRoll            = 0x048; // float mfRoll
+    constexpr ptrdiff_t kCamExtPitch        = 0x05c; // float mfExtendedPitch
+    constexpr ptrdiff_t kCamExtYaw          = 0x060; // float mfExtendedYaw
+    constexpr ptrdiff_t kCamExtRoll         = 0x064; // float mfExtendedRoll
+    constexpr ptrdiff_t kCamViewMtx         = 0x070; // cMatrixf m_mtxView
+    constexpr ptrdiff_t kCamFrustum      = 0x3c0; // cFrustum mFrustum
+    constexpr ptrdiff_t kCamViewDirty       = 0x6b9; // bool mbViewUpdated
+    constexpr ptrdiff_t kCamProjDirty       = 0x6ba; // bool mbProjectionUpdated
+    constexpr ptrdiff_t kCamFrustumDirty    = 0x6bc; // bool mbFrustumUpdated
+    constexpr ptrdiff_t kCamExtFrustumDirty = 0x6bd; // bool mbExtFrustumUpdated
+
+    // hpl::cViewport
+    constexpr ptrdiff_t kViewportCamera     = 0x018; // cCamera* mpCamera
+    constexpr ptrdiff_t kViewportFrameBuf   = 0x048; // iFrameBuffer* mRenderTarget.mpFrameBuffer (NULL = screen)
+
+    // hpl::cFrustum
+    constexpr ptrdiff_t kFrustumFar      = 0x010;
+    constexpr ptrdiff_t kFrustumNear     = 0x014;
+    constexpr ptrdiff_t kFrustumAspect   = 0x018;
+    constexpr ptrdiff_t kFrustumFov      = 0x01c;
+    constexpr ptrdiff_t kFrustumProj     = 0x0c8;
+    constexpr ptrdiff_t kFrustumView     = 0x148;
+} // namespace off
+
+// -------------------------------------------------------------- GL helpers
+#define GL_FRAMEBUFFER_              0x8D40
+#define GL_READ_FRAMEBUFFER_         0x8CA8
+#define GL_DRAW_FRAMEBUFFER_         0x8CA9
+#define GL_READ_FRAMEBUFFER_BINDING_ 0x8CAA
+#define GL_DRAW_FRAMEBUFFER_BINDING_ 0x8CA6
+#define GL_COLOR_ATTACHMENT0_        0x8CE0
+
+typedef void (*PFN_GenFramebuffers)(GLsizei, GLuint*);
+typedef void (*PFN_DeleteFramebuffers)(GLsizei, const GLuint*);
+typedef void (*PFN_BindFramebuffer)(GLenum, GLuint);
+typedef void (*PFN_FramebufferTexture2D)(GLenum, GLenum, GLenum, GLuint, GLint);
+typedef void (*PFN_BlitFramebuffer)(GLint, GLint, GLint, GLint, GLint, GLint, GLint, GLint, GLbitfield, GLenum);
+typedef void (*PFN_GetFramebufferAttachmentParameteriv)(GLenum, GLenum, GLenum, GLint*);
+
+static PFN_GenFramebuffers      p_glGenFramebuffers = nullptr;
+static PFN_DeleteFramebuffers   p_glDeleteFramebuffers = nullptr;
+static PFN_BindFramebuffer      p_glBindFramebuffer = nullptr;
+static PFN_BindFramebuffer      p_glBindFramebufferEXT = nullptr;
+static PFN_FramebufferTexture2D p_glFramebufferTexture2D = nullptr;
+static PFN_BlitFramebuffer      p_glBlitFramebuffer = nullptr;
+static PFN_GetFramebufferAttachmentParameteriv p_glGetFbAttachParam = nullptr;
+
+// --------------------------------------------------------------- mod state
+static xrs::Session g_xr;
+static bool g_xrAttempted = false;
+static bool g_xrOk = false;
+static bool g_noXr = false;
+static bool g_sbsFallback = false;
+
+static std::atomic<uint64_t> g_frame{0};
+static std::atomic<uint64_t> g_renderCalls{0};
+static std::atomic<uint64_t> g_stereoFrames{0};
+static std::atomic<uint64_t> g_getFrustumCalls{0};
+static std::atomic<uint64_t> g_setProjCalls{0};
+
+static int  g_renderDepth = 0;
+static bool g_inEyePass = false;
+static int  g_eye = 0;
+static bool g_xrFrameBegun = false;
+
+static void* g_cameraObj = nullptr;
+static GLuint g_lastPassFbo = 0;
+static uint64_t g_fboBindHits = 0;
+
+static GLuint g_eyeTex[2] = {0, 0};
+static GLuint g_eyeFbo[2] = {0, 0};
+static int    g_eyeW = 0, g_eyeH = 0;
+static int    g_fullW = 0, g_fullH = 0;
+static int    g_capturedMask = 0;
+
+static bool  g_xrOriginSet = false;
+static float g_xrOrigin[3] = {0, 0, 0};
+static float g_worldScale = 1.0f;
+static float g_curCamBasePos[3] = {0, 0, 0};
+static float g_curPlayerYaw = 0.0f;
+static float g_baseYaw = 0.0f;
+static bool  g_baseYawInit = false;
+static float g_turnSpeed = 38.0f;
+static int   g_iRenderDepth = 0;
+
+// Menu vs Gameplay mode + floating head-tracked menu quad
+static std::atomic<bool> g_gameplayMode{false};
+static bool    g_menuQuadAnchored = false;
+static XrPosef g_menuQuadPose{ {0, 0, 0, 1}, {0, 0, -1.8f} };
+static bool    g_rendered3DThisFrame = false;
+static void*   g_lastCameraLogged = nullptr;
+
+// Synthetic SDL2 input queue driven by OpenXR controllers
+static std::mutex g_sdlEventMutex;
+static std::deque<SDL_Event> g_sdlEvents;
+static SDL_Window* g_sdlWindow = nullptr;
+static float g_menuCursorX = 0.0f, g_menuCursorY = 0.0f;
+static bool  g_menuCursorInit = false;
+static float g_turnAccumX = 0.0f, g_turnAccumY = 0.0f;
+static int   g_pendingRelX = 0, g_pendingRelY = 0;
+
+struct ControllerPrev {
+    bool w=false, a=false, s=false, d=false;
+    bool lmb=false, rmb=false;
+    bool shift=false, keyE=false, space=false, keyC=false, keyF=false, keyTab=false, esc=false;
+    bool recenter=false;
+};
+static ControllerPrev g_ctrlPrev;
+
+static bool g_firstInfoLogged = false;
+static bool g_firstStereoLogged = false;
+static float g_lastProj0 = 0.0f, g_lastProj5 = 0.0f;
+static int   g_projLogCount = 0;
+
+// Ring buffer for SetProjectionMatrix to bypass HPL3's pointer-identity early-out.
+alignas(16) static float g_projPool[16][16];
+static uint32_t g_projPoolIdx = 0;
+
+// ------------------------------------------------ GL FBO capture & helpers
+static void RecordFboBind(GLenum target, GLuint fb) {
+    if (!g_inEyePass) return;
+    ++g_fboBindHits;
+    if (fb != 0 && (target == GL_FRAMEBUFFER_ || target == GL_DRAW_FRAMEBUFFER_)) {
+        g_lastPassFbo = fb;
+    }
+}
+
+static void Wrap_glBindFramebuffer(GLenum target, GLuint fb) {
+    RecordFboBind(target, fb);
+    if (p_glBindFramebuffer) p_glBindFramebuffer(target, fb);
+}
+
+static void Wrap_glBindFramebufferEXT(GLenum target, GLuint fb) {
+    RecordFboBind(target, fb);
+    if (p_glBindFramebufferEXT) p_glBindFramebufferEXT(target, fb);
+}
+
+static bool ResolveGlFns() {
+    if (p_glBlitFramebuffer && p_glBindFramebuffer) return true;
+    using GpaFn = __GLXextFuncPtr (*)(const GLubyte*);
+    static GpaFn real_gpa = (GpaFn)dlsym(RTLD_NEXT, "glXGetProcAddressARB");
+    if (!real_gpa) real_gpa = (GpaFn)dlsym(RTLD_NEXT, "glXGetProcAddress");
+    if (!real_gpa) return false;
+
+    auto get = [&](const char* n) -> void* { return (void*)real_gpa((const GLubyte*)n); };
+    if (!p_glGenFramebuffers)      p_glGenFramebuffers      = (PFN_GenFramebuffers)get("glGenFramebuffers");
+    if (!p_glDeleteFramebuffers)   p_glDeleteFramebuffers   = (PFN_DeleteFramebuffers)get("glDeleteFramebuffers");
+    if (!p_glBindFramebuffer)      p_glBindFramebuffer      = (PFN_BindFramebuffer)get("glBindFramebuffer");
+    if (!p_glBindFramebufferEXT)   p_glBindFramebufferEXT   = (PFN_BindFramebuffer)get("glBindFramebufferEXT");
+    if (!p_glFramebufferTexture2D) p_glFramebufferTexture2D = (PFN_FramebufferTexture2D)get("glFramebufferTexture2D");
+    if (!p_glBlitFramebuffer)      p_glBlitFramebuffer      = (PFN_BlitFramebuffer)get("glBlitFramebuffer");
+    if (!p_glGetFbAttachParam)     p_glGetFbAttachParam     = (PFN_GetFramebufferAttachmentParameteriv)get("glGetFramebufferAttachmentParameteriv");
+    return p_glGenFramebuffers && p_glBindFramebuffer &&
+           p_glFramebufferTexture2D && p_glBlitFramebuffer;
+}
+
+static bool EnsureEyeTargets(int w, int h) {
+    if (w <= 0 || h <= 0) return false;
+    if (g_eyeFbo[0] && g_eyeW == w && g_eyeH == h) return true;
+    if (!ResolveGlFns()) return false;
+
+    if (g_eyeFbo[0] && p_glDeleteFramebuffers) p_glDeleteFramebuffers(2, g_eyeFbo);
+    if (g_eyeTex[0]) glDeleteTextures(2, g_eyeTex);
+    g_eyeFbo[0] = g_eyeFbo[1] = g_eyeTex[0] = g_eyeTex[1] = 0;
+
+    GLint prevDraw = 0, prevRead = 0;
+    glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING_, &prevDraw);
+    glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING_, &prevRead);
+
+    glGenTextures(2, g_eyeTex);
+    p_glGenFramebuffers(2, g_eyeFbo);
+    for (int i = 0; i < 2; ++i) {
+        glBindTexture(GL_TEXTURE_2D, g_eyeTex[i]);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+        p_glBindFramebuffer(GL_FRAMEBUFFER_, g_eyeFbo[i]);
+        p_glFramebufferTexture2D(GL_FRAMEBUFFER_, GL_COLOR_ATTACHMENT0_,
+                                 GL_TEXTURE_2D, g_eyeTex[i], 0);
+    }
+    glBindTexture(GL_TEXTURE_2D, 0);
+    p_glBindFramebuffer(GL_READ_FRAMEBUFFER_, (GLuint)prevRead);
+    p_glBindFramebuffer(GL_DRAW_FRAMEBUFFER_, (GLuint)prevDraw);
+
+    g_eyeW = w;
+    g_eyeH = h;
+    Log("Created per-eye capture FBOs: 2 x %dx%d (fbo=%u,%u)", w, h, g_eyeFbo[0], g_eyeFbo[1]);
+    return true;
+}
+
+static void QueryFboColorSize(GLuint fbo, int* outW, int* outH) {
+    if (fbo == 0 || !p_glGetFbAttachParam || !p_glBindFramebuffer) return;
+    p_glBindFramebuffer(GL_READ_FRAMEBUFFER_, fbo);
+    GLint objType = 0, objName = 0;
+    p_glGetFbAttachParam(GL_READ_FRAMEBUFFER_, GL_COLOR_ATTACHMENT0_,
+                         0x8CD0 /* GL_FRAMEBUFFER_ATTACHMENT_OBJECT_TYPE */, &objType);
+    p_glGetFbAttachParam(GL_READ_FRAMEBUFFER_, GL_COLOR_ATTACHMENT0_,
+                         0x8CD1 /* GL_FRAMEBUFFER_ATTACHMENT_OBJECT_NAME */, &objName);
+    if (objType == GL_TEXTURE && objName > 0) {
+        GLint prevTex = 0;
+        glGetIntegerv(GL_TEXTURE_BINDING_2D, &prevTex);
+        glBindTexture(GL_TEXTURE_2D, (GLuint)objName);
+        GLint tw = 0, th = 0;
+        glGetTexLevelParameteriv(GL_TEXTURE_2D, 0, GL_TEXTURE_WIDTH, &tw);
+        glGetTexLevelParameteriv(GL_TEXTURE_2D, 0, GL_TEXTURE_HEIGHT, &th);
+        glBindTexture(GL_TEXTURE_2D, (GLuint)prevTex);
+        if (tw > 0 && th > 0) {
+            *outW = tw;
+            *outH = th;
+        }
+    }
+}
+
+static void CaptureEye(int eye, bool applyAsymCrop) {
+    if (eye < 0 || eye > 1) return;
+    if (!ResolveGlFns()) return;
+
+    GLint prevDraw = 0, prevRead = 0;
+    glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING_, &prevDraw);
+    glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING_, &prevRead);
+
+    // SOMA renders the complete frame (3D + post-effects + 2D GUI) into its
+    // internal main FBO (prevDraw != 0) and only blits to FBO 0 in SwapBuffers().
+    GLuint src = (prevDraw != 0) ? (GLuint)prevDraw : g_lastPassFbo;
+
+    GLint vp[4] = {0, 0, 0, 0};
+    glGetIntegerv(GL_VIEWPORT, vp);
+    int srcW = (g_fullW > 0) ? g_fullW : vp[2];
+    int srcH = (g_fullH > 0) ? g_fullH : vp[3];
+    QueryFboColorSize(src, &srcW, &srcH);
+    if (srcW <= 0 || srcH <= 0) {
+        p_glBindFramebuffer(GL_READ_FRAMEBUFFER_, (GLuint)prevRead);
+        p_glBindFramebuffer(GL_DRAW_FRAMEBUFFER_, (GLuint)prevDraw);
+        return;
+    }
+
+    int capW = srcW, capH = srcH;
+    if (g_xr.Ready()) g_xr.SwapchainSize(&capW, &capH);
+    if (!EnsureEyeTargets(capW, capH)) {
+        p_glBindFramebuffer(GL_READ_FRAMEBUFFER_, (GLuint)prevRead);
+        p_glBindFramebuffer(GL_DRAW_FRAMEBUFFER_, (GLuint)prevDraw);
+        return;
+    }
+
+    int sx0 = 0, sy0 = 0, sx1 = srcW, sy1 = srcH;
+    if (applyAsymCrop && g_xrOk && g_xr.Ready() && g_xr.View(eye).valid) {
+        const XrFovf& f = g_xr.View(eye).fov;
+        const float tl = std::tan(f.angleLeft),  tr = std::tan(f.angleRight);
+        const float tu = std::tan(f.angleUp),    td = std::tan(f.angleDown);
+        const float th = std::max(-tl, tr);
+        const float tv = std::max(tu, -td);
+        if (th > 1e-4f && tv > 1e-4f) {
+            sx0 = (int)std::lround(((tl + th) / (2.0f * th)) * (float)srcW);
+            sx1 = (int)std::lround(((tr + th) / (2.0f * th)) * (float)srcW);
+            sy0 = (int)std::lround(((td + tv) / (2.0f * tv)) * (float)srcH);
+            sy1 = (int)std::lround(((tu + tv) / (2.0f * tv)) * (float)srcH);
+            sx0 = std::max(0, std::min(srcW, sx0));
+            sx1 = std::max(0, std::min(srcW, sx1));
+            sy0 = std::max(0, std::min(srcH, sy0));
+            sy1 = std::max(0, std::min(srcH, sy1));
+            if (sx1 <= sx0 || sy1 <= sy0) {
+                sx0 = 0; sy0 = 0; sx1 = srcW; sy1 = srcH;
+            }
+        }
+    }
+
+    GLboolean wasSrgb = glIsEnabled(0x8DB9 /* GL_FRAMEBUFFER_SRGB */);
+    if (wasSrgb) glDisable(0x8DB9);
+
+    if (!g_firstStereoLogged && applyAsymCrop) {
+        Log("CaptureEye(%d): srcFbo=%u (%dx%d) crop=(%d,%d)-(%d,%d) -> eye=%dx%d",
+            eye, src, srcW, srcH, sx0, sy0, sx1, sy1, g_eyeW, g_eyeH);
+    }
+
+    p_glBindFramebuffer(GL_READ_FRAMEBUFFER_, src);
+    if (src == 0) glReadBuffer(GL_BACK);
+    p_glBindFramebuffer(GL_DRAW_FRAMEBUFFER_, g_eyeFbo[eye]);
+    p_glBlitFramebuffer(sx0, sy0, sx1, sy1, 0, 0, g_eyeW, g_eyeH,
+                        GL_COLOR_BUFFER_BIT, GL_LINEAR);
+
+    if (wasSrgb) glEnable(0x8DB9);
+    p_glBindFramebuffer(GL_READ_FRAMEBUFFER_, (GLuint)prevRead);
+    p_glBindFramebuffer(GL_DRAW_FRAMEBUFFER_, (GLuint)prevDraw);
+
+    g_capturedMask |= (1 << eye);
+}
+
+static void CompositeMirror() {
+    if (!ResolveGlFns() || !g_eyeFbo[0] || g_capturedMask != 3) return;
+    if (g_fullW <= 0 || g_fullH <= 0) return;
+
+    float srcA = (float)g_eyeW / (float)g_eyeH;
+    int dw = g_fullW, dh = (int)(g_fullW / srcA);
+    if (dh > g_fullH) { dh = g_fullH; dw = (int)(g_fullH * srcA); }
+    int dx = (g_fullW - dw) / 2, dy = (g_fullH - dh) / 2;
+
+    p_glBindFramebuffer(GL_DRAW_FRAMEBUFFER_, 0);
+    glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
+    glClear(GL_COLOR_BUFFER_BIT);
+    p_glBindFramebuffer(GL_READ_FRAMEBUFFER_, g_eyeFbo[0]);
+    p_glBlitFramebuffer(0, 0, g_eyeW, g_eyeH, dx, dy, dx + dw, dy + dh,
+                        GL_COLOR_BUFFER_BIT, GL_LINEAR);
+    p_glBindFramebuffer(GL_FRAMEBUFFER_, 0);
+}
+
+static void CompositeSideBySide() {
+    if (!ResolveGlFns() || !g_eyeFbo[0] || g_capturedMask != 3) return;
+    if (g_fullW <= 0 || g_fullH <= 0) return;
+    const int half = g_fullW / 2;
+
+    for (int e = 0; e < 2; ++e) {
+        p_glBindFramebuffer(GL_READ_FRAMEBUFFER_, g_eyeFbo[e]);
+        p_glBindFramebuffer(GL_DRAW_FRAMEBUFFER_, 0);
+        p_glBlitFramebuffer(0, 0, g_eyeW, g_eyeH,
+                            e * half, 0, e * half + half, g_fullH,
+                            GL_COLOR_BUFFER_BIT, GL_LINEAR);
+    }
+    p_glBindFramebuffer(GL_FRAMEBUFFER_, 0);
+}
+
+// --------------------------------------------------------- HPL3 engine hooks
+using PFN_RenderViewport = void (*)(void* scene, void* viewport, float frameTime, uint32_t flags);
+using PFN_RenderScene = void (*)(void* self, float frameTime, void* frustum, void* world,
+                                 void* settings, void* target, bool toPost, void* callbacks);
+using PFN_SetProj = void (*)(void* self, const float* proj);
+using PFN_GetWindowFocus = bool (*)(void* self);
+using PFN_SetRelMouse = void (*)(void* self, bool rel);
+using PFN_CameraFloat = void (*)(void* camera, float val);
+
+static PFN_RenderViewport o_RenderViewport = nullptr;
+static PFN_RenderScene    o_RenderScene    = nullptr;
+static PFN_SetProj        o_SetProj        = nullptr;
+static PFN_GetWindowFocus o_GetWindowFocus = nullptr;
+static PFN_SetRelMouse    o_SetRelMouse    = nullptr;
+static PFN_CameraFloat    o_CamAddYaw      = nullptr;
+static PFN_CameraFloat    o_CamSetYaw      = nullptr;
+
+static void d_CamAddYaw(void* camera, float delta) {
+    if (camera && camera == g_cameraObj && g_xrOk && g_xr.Ready() && g_gameplayMode.load()) {
+        if (g_baseYawInit) g_baseYaw += delta;
+    }
+    if (o_CamAddYaw) o_CamAddYaw(camera, delta);
+}
+
+static void d_CamSetYaw(void* camera, float val) {
+    if (camera && camera == g_cameraObj && g_xrOk && g_xr.Ready() && g_gameplayMode.load()) {
+        g_baseYaw = val;
+        g_baseYawInit = true;
+    }
+    if (o_CamSetYaw) o_CamSetYaw(camera, val);
+}
+
+static void d_RenderScene(void* self, float frameTime, void* frustum, void* world,
+                          void* settings, void* target, bool toPost, void* callbacks) {
+    const int d = ++g_iRenderDepth;
+    o_RenderScene(self, frameTime, frustum, world, settings, target, toPost, callbacks);
+    // Draw tracked VR hands into the 3D scene FBO (while scene depth buffer is active,
+    // before post-processing runs).
+    if (d == 1 && g_inEyePass && frustum && g_xrOk && g_xr.Ready() && g_xrOriginSet) {
+        const xrs::InputState& in = g_xr.Input();
+        if (in.handValid[0] || in.handValid[1]) {
+            const float* viewMtx = (const float*)((const char*)frustum + off::kFrustumView);
+            const float* projMtx = (const float*)((const char*)frustum + off::kFrustumProj);
+            vrhands::Draw(viewMtx, projMtx,
+                          g_curCamBasePos, g_curPlayerYaw,
+                          g_xrOrigin, g_worldScale,
+                          in.handValid, in.handPose, Log);
+        }
+    }
+    --g_iRenderDepth;
+}
+
+static void AnchorMenuQuadInFrontOfHead() {
+    if (!g_xrOk || !g_xr.Ready()) return;
+    const xrs::EyeView& v0 = g_xr.View(0);
+    const xrs::EyeView& v1 = g_xr.View(1);
+    if (!v0.valid || !v1.valid) return;
+
+    const float hx = 0.5f * (v0.pose.position.x + v1.pose.position.x);
+    const float hy = 0.5f * (v0.pose.position.y + v1.pose.position.y);
+    const float hz = 0.5f * (v0.pose.position.z + v1.pose.position.z);
+
+    // Extract head yaw only so the menu panel always stands upright and level.
+    const float qx = v0.pose.orientation.x;
+    const float qy = v0.pose.orientation.y;
+    const float qz = v0.pose.orientation.z;
+    const float qw = v0.pose.orientation.w;
+    const float yaw = std::atan2(2.0f * (qw * qy + qx * qz), 1.0f - 2.0f * (qy * qy + qx * qx));
+
+    // Forward vector in LOCAL space for yaw around +Y (looking down -Z when yaw=0).
+    const float fx = -std::sin(yaw);
+    const float fz = -std::cos(yaw);
+    const float dist = 1.85f;
+
+    g_menuQuadPose.position = { hx + fx * dist, hy, hz + fz * dist };
+    g_menuQuadPose.orientation = { 0.0f, std::sin(yaw * 0.5f), 0.0f, std::cos(yaw * 0.5f) };
+    g_menuQuadAnchored = true;
+    Log("Menu quad anchored at (%.2f, %.2f, %.2f) yaw=%.1f deg",
+        g_menuQuadPose.position.x, g_menuQuadPose.position.y, g_menuQuadPose.position.z,
+        yaw * 57.2958f);
+}
+
+static void d_SetRelMouse(void* self, bool rel) {
+    bool prev = g_gameplayMode.exchange(rel);
+    if (prev != rel) {
+        Log("Mode transition: cLuxInputHandler::SetRelativeMouseMode(%d) -> %s",
+            rel ? 1 : 0, rel ? "STEREO GAMEPLAY VR" : "HEAD-TRACKED MENU QUAD");
+        if (!rel) {
+            g_menuQuadAnchored = false;
+        } else {
+            g_xrOriginSet = false; // re-latch standing origin when entering gameplay
+            g_baseYawInit = false;
+        }
+    }
+    if (o_SetRelMouse) o_SetRelMouse(self, rel);
+}
+
+static bool d_GetWindowFocus(void* self) {
+    // Keep SOMA rendering in VR even when the desktop window loses focus.
+    if (g_xrOk || g_sbsFallback) return true;
+    return o_GetWindowFocus ? o_GetWindowFocus(self) : true;
+}
+
+static bool StereoActive() {
+    return (g_xrOk && g_xr.Ready()) || g_sbsFallback;
+}
+
+static void d_SetProj(void* self, const float* proj) {
+    ++g_setProjCalls;
+    if (g_inEyePass && proj && StereoActive()) {
+        if (g_projLogCount < 8 &&
+            (std::fabs(proj[0] - g_lastProj0) > 0.03f || std::fabs(proj[5] - g_lastProj5) > 0.03f)) {
+            g_lastProj0 = proj[0];
+            g_lastProj5 = proj[5];
+            ++g_projLogCount;
+            Log("d_SetProj #%d (eye=%d): m00=%.4f m11=%.4f m22=%.4f m23=%.4f",
+                g_projLogCount, g_eye, proj[0], proj[5], proj[10], proj[11]);
+        }
+        // Copy to ring buffer so iRenderFunctions::SetProjectionMatrix's pointer
+        // identity early-out (`cmp %rbx, 0x20(%r14)`) never skips an eye pass.
+        float* slot = g_projPool[(g_projPoolIdx++) & 15];
+        std::memcpy(slot, proj, 64);
+        o_SetProj(self, slot);
+        return;
+    }
+    o_SetProj(self, proj);
+}
+
+static void d_RenderViewport(void* scene, void* viewport, float frameTime, uint32_t flags) {
+    ++g_renderCalls;
+    const int depth = ++g_renderDepth;
+    const bool top = (depth == 1);
+
+    void* camera = viewport ? *(void**)((char*)viewport + off::kViewportCamera) : nullptr;
+    void* rtFbo  = viewport ? *(void**)((char*)viewport + off::kViewportFrameBuf) : nullptr;
+    const bool isMainScreen3D = top && camera && (rtFbo == nullptr) && ((flags & 1u) != 0);
+
+    // Acquire OpenXR frame BEFORE rendering so poses have minimum latency.
+    if (isMainScreen3D && g_xrOk && !g_xrFrameBegun) {
+        if (g_xr.BeginFrame()) {
+            g_xrFrameBegun = true;
+            g_xr.SyncInput();
+        }
+    }
+
+    if (!isMainScreen3D || !StereoActive()) {
+        o_RenderViewport(scene, viewport, frameTime, flags);
+        --g_renderDepth;
+        return;
+    }
+
+    g_rendered3DThisFrame = true;
+
+    // In Menu / Pause / Cursor mode (OpenXR active), render a single crisp 16:9 frame
+    // and present it on a head-tracked floating quad in LOCAL space.
+    if (g_xrOk && g_xr.Ready() && !g_gameplayMode.load()) {
+        g_capturedMask = 0;
+        o_RenderViewport(scene, viewport, frameTime, flags);
+        CaptureEye(0, false);
+        --g_renderDepth;
+        return;
+    }
+
+    g_cameraObj = camera;
+    char* C = (char*)camera;
+    float* pPos      = (float*)(C + off::kCamPos);
+    float* pPitch    = (float*)(C + off::kCamPitch);
+    float* pYaw      = (float*)(C + off::kCamYaw);
+    float* pRoll     = (float*)(C + off::kCamRoll);
+    float* pExtPitch = (float*)(C + off::kCamExtPitch);
+    float* pExtYaw   = (float*)(C + off::kCamExtYaw);
+    float* pExtRoll  = (float*)(C + off::kCamExtRoll);
+    float* pFov      = (float*)(C + off::kCamFov);
+    float* pAsp      = (float*)(C + off::kCamAspect);
+
+    const float oPos[3] = { pPos[0], pPos[1], pPos[2] };
+    const float oPitch = *pPitch, oYaw = *pYaw, oRoll = *pRoll;
+    const float oExtP = *pExtPitch, oExtY = *pExtYaw, oExtR = *pExtRoll;
+    const float oFov = *pFov, oAsp = *pAsp;
+
+    g_curCamBasePos[0] = oPos[0];
+    g_curCamBasePos[1] = oPos[1];
+    g_curCamBasePos[2] = oPos[2];
+    g_curPlayerYaw = oYaw;
+
+    if (camera != g_lastCameraLogged) {
+        g_lastCameraLogged = camera;
+        g_baseYaw = oYaw;
+        g_baseYawInit = true;
+        int projType = *(int*)(C + 0x3c);
+        int rotMode  = *(int*)(C + 0x68);
+        Log("Camera %p: projType=%d rotMode=%d fov=%.4f(%.1fdeg) asp=%.4f pyr=(%.3f,%.3f,%.3f) ext=(%.3f,%.3f,%.3f)",
+            camera, projType, rotMode, oFov, oFov * 57.2958f, oAsp, oPitch, oYaw, oRoll, oExtP, oExtY, oExtR);
+    }
+    if (!g_baseYawInit) {
+        g_baseYaw = oYaw;
+        g_baseYawInit = true;
+    }
+
+    const float baseYaw = g_baseYaw;
+    g_curCamBasePos[0] = oPos[0];
+    g_curCamBasePos[1] = oPos[1];
+    g_curCamBasePos[2] = oPos[2];
+    g_curPlayerYaw = baseYaw;
+
+    float lastHeadPitch = oPitch;
+    float lastHeadYaw   = 0.0f;
+    bool  haveHeadPose  = false;
+
+    g_capturedMask = 0;
+    for (int eye = 0; eye < 2; ++eye) {
+        g_eye = eye;
+        g_lastPassFbo = 0;
+        g_inEyePass = true;
+
+        float addPitch = 0.0f, addYaw = 0.0f, addRoll = 0.0f;
+        float localDisp[3] = { 0.0f, 0.0f, 0.0f };
+
+        if (g_xrOk && g_xr.Ready() && g_xr.View(eye).valid) {
+            const xrs::EyeView& ev = g_xr.View(eye);
+            const xrs::EyeView& v0 = g_xr.View(0);
+            const xrs::EyeView& v1 = g_xr.View(1);
+
+            if (!g_xrOriginSet && v0.valid && v1.valid) {
+                g_xrOrigin[0] = 0.5f * (v0.pose.position.x + v1.pose.position.x);
+                g_xrOrigin[1] = 0.5f * (v0.pose.position.y + v1.pose.position.y);
+                g_xrOrigin[2] = 0.5f * (v0.pose.position.z + v1.pose.position.z);
+                g_xrOriginSet = true;
+                Log("XR origin latched at (%.3f, %.3f, %.3f)",
+                    g_xrOrigin[0], g_xrOrigin[1], g_xrOrigin[2]);
+            }
+
+            // OpenXR orientation quaternion -> HPL3 Euler (Y-X-Z).
+            const float qx = ev.pose.orientation.x;
+            const float qy = ev.pose.orientation.y;
+            const float qz = ev.pose.orientation.z;
+            const float qw = ev.pose.orientation.w;
+            addYaw   = std::atan2(2.0f * (qw * qy + qx * qz), 1.0f - 2.0f * (qy * qy + qx * qx));
+            float sp = 2.0f * (qw * qx - qy * qz);
+            addPitch = std::asin(std::max(-1.0f, std::min(1.0f, sp)));
+            addRoll  = std::atan2(2.0f * (qw * qz + qx * qy), 1.0f - 2.0f * (qx * qx + qz * qz));
+            lastHeadPitch = addPitch;
+            lastHeadYaw   = addYaw;
+            haveHeadPose  = true;
+
+            localDisp[0] = (ev.pose.position.x - g_xrOrigin[0]) * g_worldScale;
+            localDisp[1] = (ev.pose.position.y - g_xrOrigin[1]) * g_worldScale;
+            localDisp[2] = (ev.pose.position.z - g_xrOrigin[2]) * g_worldScale;
+
+            // Symmetric frustum covering the exact asymmetric eye tangents.
+            const float tl = std::tan(ev.fov.angleLeft),  tr = std::tan(ev.fov.angleRight);
+            const float tu = std::tan(ev.fov.angleUp),    td = std::tan(ev.fov.angleDown);
+            const float th = std::max(-tl, tr);
+            const float tv = std::max(tu, -td);
+            *pFov = 2.0f * std::atan(tv);
+            *pAsp = th / tv;
+            g_xr.SetRenderAspect(eye, th / tv);
+            g_xr.SetRenderedPose(eye, ev.pose);
+        } else if (g_sbsFallback) {
+            localDisp[0] = (eye == 0) ? -0.032f : +0.032f;
+        }
+
+        const float cy = std::cos(baseYaw), sy = std::sin(baseYaw);
+        const float wx =  cy * localDisp[0] + sy * localDisp[2];
+        const float wy =  localDisp[1];
+        const float wz = -sy * localDisp[0] + cy * localDisp[2];
+
+        pPos[0] = oPos[0] + wx;
+        pPos[1] = oPos[1] + wy;
+        pPos[2] = oPos[2] + wz;
+        // Keep VR horizon strictly level (don't add mouse pitch or head-bob roll/pitch).
+        *pPitch    = addPitch;
+        *pYaw      = baseYaw + addYaw;
+        *pRoll     = addRoll;
+        *pExtPitch = 0.0f;
+        *pExtYaw   = 0.0f;
+        *pExtRoll  = 0.0f;
+
+        *(uint8_t*)(C + off::kCamViewDirty)       = 1;
+        *(uint8_t*)(C + off::kCamProjDirty)       = 1;
+        *(uint8_t*)(C + off::kCamFrustumDirty)    = 1;
+        *(uint8_t*)(C + off::kCamExtFrustumDirty) = 1;
+
+        o_RenderViewport(scene, viewport, frameTime, flags);
+
+        g_inEyePass = false;
+        CaptureEye(eye, true);
+    }
+
+    // Restore body position, FOV/aspect, and ext angles, while leaving VR gaze
+    // pitch/yaw on cCamera so SOMA's interact raycast and WASD locomotion follow
+    // where the player is actually looking in VR!
+    pPos[0] = oPos[0]; pPos[1] = oPos[1]; pPos[2] = oPos[2];
+    if (haveHeadPose) {
+        *pPitch = lastHeadPitch;
+        *pYaw   = baseYaw + lastHeadYaw;
+        *pRoll  = 0.0f;
+    } else {
+        *pPitch = oPitch; *pYaw = oYaw; *pRoll = oRoll;
+    }
+    *pExtPitch = oExtP; *pExtYaw = oExtY; *pExtRoll = oExtR;
+    *pFov   = oFov;   *pAsp = oAsp;
+    *(uint8_t*)(C + off::kCamViewDirty)       = 1;
+    *(uint8_t*)(C + off::kCamProjDirty)       = 1;
+    *(uint8_t*)(C + off::kCamFrustumDirty)    = 1;
+    *(uint8_t*)(C + off::kCamExtFrustumDirty) = 1;
+
+    g_eye = 0;
+    if (!g_firstStereoLogged) {
+        g_firstStereoLogged = true;
+        Log("First stereo RenderViewport complete! flags=0x%x capturedMask=%d",
+            flags, g_capturedMask);
+    }
+    ++g_stereoFrames;
+    --g_renderDepth;
+}
+
+static void InstallEngineHooks() {
+    auto install = [](const char* name, void* detour, void** outOrig) -> bool {
+        void* sym = dlsym(RTLD_DEFAULT, name);
+        if (!sym) {
+            Log("HOOK FAIL: symbol not found: %s", name);
+            return false;
+        }
+        if (!hook::Install(sym, detour, outOrig)) {
+            Log("HOOK FAIL: inline hook failed for %s @ %p", name, sym);
+            return false;
+        }
+        Log("HOOK OK: %s @ %p -> tramp %p", name, sym, *outOrig);
+        return true;
+    };
+
+    install("_ZN3hpl6cScene14RenderViewportEPNS_9cViewportEfj",
+            (void*)d_RenderViewport, (void**)&o_RenderViewport);
+    install("_ZN3hpl9iRenderer6RenderEfPNS_8cFrustumEPNS_6cWorldEPNS_15cRenderSettingsEPNS_13cRenderTargetEbPSt4listIPNS_17iRendererCallbackESaISB_EE",
+            (void*)d_RenderScene, (void**)&o_RenderScene);
+    install("_ZN3hpl16iRenderFunctions19SetProjectionMatrixEPKNS_7cMatrixIfEE",
+            (void*)d_SetProj, (void**)&o_SetProj);
+    install("_ZN3hpl17cLowLevelInputSDL22GetWindowHasInputFocusEv",
+            (void*)d_GetWindowFocus, (void**)&o_GetWindowFocus);
+    install("_ZN16cLuxInputHandler20SetRelativeMouseModeEb",
+            (void*)d_SetRelMouse, (void**)&o_SetRelMouse);
+    install("_ZN3hpl7cCamera6AddYawEf",
+            (void*)d_CamAddYaw, (void**)&o_CamAddYaw);
+    install("_ZN3hpl7cCamera6SetYawEf",
+            (void*)d_CamSetYaw, (void**)&o_CamSetYaw);
+}
+
+// ----------------------------------------- OpenXR controller -> SDL2 bridge
+static Uint32 GetSomaWindowID() {
+    if (!g_sdlWindow) return 0;
+    using Fn = Uint32 (*)(SDL_Window*);
+    static Fn real_fn = (Fn)dlsym(RTLD_NEXT, "SDL_GetWindowID");
+    return real_fn ? real_fn(g_sdlWindow) : 1;
+}
+
+static void QueueKey(SDL_Scancode sc, SDL_Keycode sym, bool down) {
+    SDL_Event ev{};
+    ev.type = down ? SDL_KEYDOWN : SDL_KEYUP;
+    ev.key.timestamp = (Uint32)(NowSec() * 1000.0);
+    ev.key.windowID = GetSomaWindowID();
+    ev.key.state = down ? SDL_PRESSED : SDL_RELEASED;
+    ev.key.repeat = 0;
+    ev.key.keysym.scancode = sc;
+    ev.key.keysym.sym = sym;
+    ev.key.keysym.mod = KMOD_NONE;
+    std::lock_guard<std::mutex> lk(g_sdlEventMutex);
+    g_sdlEvents.push_back(ev);
+}
+
+static void QueueMouseButton(Uint8 button, bool down) {
+    SDL_Event ev{};
+    ev.type = down ? SDL_MOUSEBUTTONDOWN : SDL_MOUSEBUTTONUP;
+    ev.button.timestamp = (Uint32)(NowSec() * 1000.0);
+    ev.button.windowID = GetSomaWindowID();
+    ev.button.which = 0;
+    ev.button.button = button;
+    ev.button.state = down ? SDL_PRESSED : SDL_RELEASED;
+    ev.button.clicks = 1;
+    ev.button.x = (Sint32)g_menuCursorX;
+    ev.button.y = (Sint32)g_menuCursorY;
+    std::lock_guard<std::mutex> lk(g_sdlEventMutex);
+    g_sdlEvents.push_back(ev);
+}
+
+static void QueueMouseMotion(int x, int y, int xrel, int yrel) {
+    SDL_Event ev{};
+    ev.type = SDL_MOUSEMOTION;
+    ev.motion.timestamp = (Uint32)(NowSec() * 1000.0);
+    ev.motion.windowID = GetSomaWindowID();
+    ev.motion.which = 0;
+    ev.motion.state = 0;
+    ev.motion.x = x;
+    ev.motion.y = y;
+    ev.motion.xrel = xrel;
+    ev.motion.yrel = yrel;
+    std::lock_guard<std::mutex> lk(g_sdlEventMutex);
+    g_sdlEvents.push_back(ev);
+}
+
+static void UpdateControllerInput() {
+    if (!g_xrOk || !g_xr.Ready()) return;
+    g_xr.SyncInput();
+    const xrs::InputState& in = g_xr.Input();
+    if (!in.active) return;
+
+    static bool loggedFirstCtrl = false;
+    if (!loggedFirstCtrl &&
+        (std::fabs(in.moveX) > 0.1f || std::fabs(in.moveY) > 0.1f ||
+         std::fabs(in.turnX) > 0.1f || std::fabs(in.turnY) > 0.1f ||
+         in.triggerL > 0.1f || in.triggerR > 0.1f ||
+         in.btnA || in.btnB || in.btnX || in.btnY || in.menu)) {
+        loggedFirstCtrl = true;
+        Log("First VR controller input received! move=(%.2f,%.2f) turn=(%.2f,%.2f) trig=(%.2f,%.2f) A=%d B=%d X=%d Y=%d M=%d",
+            in.moveX, in.moveY, in.turnX, in.turnY, in.triggerL, in.triggerR,
+            in.btnA, in.btnB, in.btnX, in.btnY, in.menu);
+    }
+
+    auto syncKey = [](bool& prev, bool cur, SDL_Scancode sc, SDL_Keycode sym) {
+        if (cur != prev) {
+            prev = cur;
+            QueueKey(sc, sym, cur);
+        }
+    };
+    auto syncBtn = [](bool& prev, bool cur, Uint8 btn) {
+        if (cur != prev) {
+            prev = cur;
+            QueueMouseButton(btn, cur);
+        }
+    };
+
+    // Both thumbstick clicks recenter XR origin and menu quad.
+    bool recenter = in.stickL && in.stickR;
+    if (recenter && !g_ctrlPrev.recenter) {
+        g_xrOriginSet = false;
+        g_menuQuadAnchored = false;
+        Log("Recentering VR origin + menu quad (L3+R3)");
+    }
+    g_ctrlPrev.recenter = recenter;
+
+    const bool gameplay = g_gameplayMode.load();
+    if (!gameplay) {
+        // Release movement keys if we just entered menu.
+        syncKey(g_ctrlPrev.w, false, SDL_SCANCODE_W, SDLK_w);
+        syncKey(g_ctrlPrev.s, false, SDL_SCANCODE_S, SDLK_s);
+        syncKey(g_ctrlPrev.a, false, SDL_SCANCODE_A, SDLK_a);
+        syncKey(g_ctrlPrev.d, false, SDL_SCANCODE_D, SDLK_d);
+
+        // Move menu cursor with either thumbstick.
+        if (!g_menuCursorInit && g_fullW > 0 && g_fullH > 0) {
+            g_menuCursorX = g_fullW * 0.5f;
+            g_menuCursorY = g_fullH * 0.5f;
+            g_menuCursorInit = true;
+        }
+        float sx = (std::fabs(in.turnX) > std::fabs(in.moveX)) ? in.turnX : in.moveX;
+        float sy = (std::fabs(in.turnY) > std::fabs(in.moveY)) ? in.turnY : in.moveY;
+        if (std::fabs(sx) < 0.15f) sx = 0.0f;
+        if (std::fabs(sy) < 0.15f) sy = 0.0f;
+        if ((sx != 0.0f || sy != 0.0f) && g_fullW > 0 && g_fullH > 0) {
+            float speed = (float)g_fullH * 0.015f;
+            float nx = std::max(0.0f, std::min((float)(g_fullW - 1), g_menuCursorX + sx * speed));
+            float ny = std::max(0.0f, std::min((float)(g_fullH - 1), g_menuCursorY - sy * speed));
+            int dx = (int)std::lround(nx - g_menuCursorX);
+            int dy = (int)std::lround(ny - g_menuCursorY);
+            g_menuCursorX = nx;
+            g_menuCursorY = ny;
+            if (dx != 0 || dy != 0) {
+                QueueMouseMotion((int)g_menuCursorX, (int)g_menuCursorY, dx, dy);
+            }
+        }
+
+        // Right trigger or A clicks; B or Menu presses Escape.
+        syncBtn(g_ctrlPrev.lmb, (in.triggerR > 0.55f) || in.btnA, SDL_BUTTON_LEFT);
+        syncBtn(g_ctrlPrev.rmb, (in.triggerL > 0.55f), SDL_BUTTON_RIGHT);
+        syncKey(g_ctrlPrev.esc, in.menu || in.btnB, SDL_SCANCODE_ESCAPE, SDLK_ESCAPE);
+    } else {
+        // Gameplay locomotion (left thumbstick -> WASD)
+        syncKey(g_ctrlPrev.w, in.moveY >  0.30f, SDL_SCANCODE_W, SDLK_w);
+        syncKey(g_ctrlPrev.s, in.moveY < -0.30f, SDL_SCANCODE_S, SDLK_s);
+        syncKey(g_ctrlPrev.a, in.moveX < -0.30f, SDL_SCANCODE_A, SDLK_a);
+        syncKey(g_ctrlPrev.d, in.moveX >  0.30f, SDL_SCANCODE_D, SDLK_d);
+
+        // Smooth yaw turning (right thumbstick X -> horizontal relative mouse delta).
+        // While holding Right Trigger (dragging doors/drawers/valves), also feed Y.
+        int rx = 0, ry = 0;
+        if (std::fabs(in.turnX) > 0.18f) {
+            g_turnAccumX += in.turnX * g_turnSpeed;
+            rx = (int)g_turnAccumX;
+            g_turnAccumX -= (float)rx;
+        } else {
+            g_turnAccumX = 0.0f;
+        }
+        if (in.triggerR > 0.50f && std::fabs(in.turnY) > 0.18f) {
+            g_turnAccumY -= in.turnY * g_turnSpeed;
+            ry = (int)g_turnAccumY;
+            g_turnAccumY -= (float)ry;
+        } else {
+            g_turnAccumY = 0.0f;
+        }
+        if (rx != 0 || ry != 0) {
+            g_pendingRelX += rx;
+            g_pendingRelY += ry;
+            QueueMouseMotion(0, 0, rx, ry);
+        }
+
+        // Triggers, grips, and buttons
+        syncBtn(g_ctrlPrev.lmb, in.triggerR > 0.50f, SDL_BUTTON_LEFT);
+        syncBtn(g_ctrlPrev.rmb, in.triggerL > 0.50f, SDL_BUTTON_RIGHT);
+        syncKey(g_ctrlPrev.shift, (in.gripL > 0.50f) || in.stickL, SDL_SCANCODE_LSHIFT, SDLK_LSHIFT);
+        syncKey(g_ctrlPrev.keyE,  in.gripR > 0.50f, SDL_SCANCODE_E, SDLK_e);
+        syncKey(g_ctrlPrev.space, in.btnA, SDL_SCANCODE_SPACE, SDLK_SPACE);
+        syncKey(g_ctrlPrev.keyC,  in.btnB || in.stickR, SDL_SCANCODE_C, SDLK_c);
+        syncKey(g_ctrlPrev.keyF,  in.btnX, SDL_SCANCODE_F, SDLK_f);
+        syncKey(g_ctrlPrev.keyTab, in.btnY, SDL_SCANCODE_TAB, SDLK_TAB);
+        syncKey(g_ctrlPrev.esc,   in.menu, SDL_SCANCODE_ESCAPE, SDLK_ESCAPE);
+    }
+}
+
+// ------------------------------------------------------ lifecycle & exports
+__attribute__((constructor))
+static void OnLoad() {
+    // Only activate inside SOMA binaries (avoid child processes like vrenv.sh).
+    if (!dlsym(RTLD_DEFAULT, "_ZN3hpl7cCamera10GetFrustumEb")) {
+        return;
+    }
+    g_isSomaProcess = true;
+    unsetenv("LD_PRELOAD");
+
+    const char* sbs = getenv("HPL3VR_SBS");
+    g_sbsFallback = (sbs && sbs[0] == '1');
+    const char* noxr = getenv("HPL3VR_NO_XR");
+    g_noXr = (noxr && noxr[0] == '1');
+    const char* ts = getenv("HPL3VR_TURN_SPEED");
+    if (ts && ts[0]) {
+        float v = std::strtof(ts, nullptr);
+        if (v > 1.0f && v < 300.0f) g_turnSpeed = v;
+    }
+
+    Log("=== libhpl3vr.so loaded into SOMA (SBS=%d NO_XR=%d) ===",
+        g_sbsFallback ? 1 : 0, g_noXr ? 1 : 0);
+    const char* rt = getenv("XR_RUNTIME_JSON");
+    Log("XR_RUNTIME_JSON=%s", rt ? rt : "(unset)");
+
+    InstallEngineHooks();
+}
+
+__attribute__((destructor))
+static void OnUnload() {
+    if (!g_isSomaProcess) return;
+    if (g_xrOk) {
+        g_xr.Shutdown();
+        g_xrOk = false;
+    }
+    Log("=== libhpl3vr.so unloaded (frames=%llu render=%llu stereo=%llu getFrustum=%llu setProj=%llu) ===",
+        (unsigned long long)g_frame.load(),
+        (unsigned long long)g_renderCalls.load(),
+        (unsigned long long)g_stereoFrames.load(),
+        (unsigned long long)g_getFrustumCalls.load(),
+        (unsigned long long)g_setProjCalls.load());
+    if (g_logFile) {
+        fclose(g_logFile);
+        g_logFile = nullptr;
+    }
+}
+
+extern "C" {
+
+__GLXextFuncPtr glXGetProcAddressARB(const GLubyte* procName) {
+    using Fn = __GLXextFuncPtr (*)(const GLubyte*);
+    static Fn real_fn = (Fn)dlsym(RTLD_NEXT, "glXGetProcAddressARB");
+    __GLXextFuncPtr p = real_fn ? real_fn(procName) : nullptr;
+    if (!g_isSomaProcess || !procName || !p) return p;
+
+    const char* name = (const char*)procName;
+    if (std::strcmp(name, "glBindFramebuffer") == 0) {
+        p_glBindFramebuffer = (PFN_BindFramebuffer)p;
+        return (__GLXextFuncPtr)Wrap_glBindFramebuffer;
+    }
+    if (std::strcmp(name, "glBindFramebufferEXT") == 0) {
+        p_glBindFramebufferEXT = (PFN_BindFramebuffer)p;
+        return (__GLXextFuncPtr)Wrap_glBindFramebufferEXT;
+    }
+    return p;
+}
+
+__GLXextFuncPtr glXGetProcAddress(const GLubyte* procName) {
+    using Fn = __GLXextFuncPtr (*)(const GLubyte*);
+    static Fn real_fn = (Fn)dlsym(RTLD_NEXT, "glXGetProcAddress");
+    __GLXextFuncPtr p = real_fn ? real_fn(procName) : nullptr;
+    if (!g_isSomaProcess || !procName || !p) return p;
+
+    const char* name = (const char*)procName;
+    if (std::strcmp(name, "glBindFramebuffer") == 0) {
+        p_glBindFramebuffer = (PFN_BindFramebuffer)p;
+        return (__GLXextFuncPtr)Wrap_glBindFramebuffer;
+    }
+    if (std::strcmp(name, "glBindFramebufferEXT") == 0) {
+        p_glBindFramebufferEXT = (PFN_BindFramebuffer)p;
+        return (__GLXextFuncPtr)Wrap_glBindFramebufferEXT;
+    }
+    return p;
+}
+
+SDL_Window* SDL_GetMouseFocus(void) {
+    using Fn = SDL_Window* (*)(void);
+    static Fn real_fn = (Fn)dlsym(RTLD_NEXT, "SDL_GetMouseFocus");
+    if (g_isSomaProcess && (g_xrOk || g_sbsFallback) && g_sdlWindow) {
+        return g_sdlWindow;
+    }
+    return real_fn ? real_fn() : nullptr;
+}
+
+SDL_Window* SDL_GetKeyboardFocus(void) {
+    using Fn = SDL_Window* (*)(void);
+    static Fn real_fn = (Fn)dlsym(RTLD_NEXT, "SDL_GetKeyboardFocus");
+    if (g_isSomaProcess && (g_xrOk || g_sbsFallback) && g_sdlWindow) {
+        return g_sdlWindow;
+    }
+    return real_fn ? real_fn() : nullptr;
+}
+
+int SDL_PollEvent(SDL_Event* event) {
+    using Fn = int (*)(SDL_Event*);
+    static Fn real_fn = (Fn)dlsym(RTLD_NEXT, "SDL_PollEvent");
+    if (g_isSomaProcess && event) {
+        std::lock_guard<std::mutex> lk(g_sdlEventMutex);
+        if (!g_sdlEvents.empty()) {
+            *event = g_sdlEvents.front();
+            g_sdlEvents.pop_front();
+            return 1;
+        }
+    }
+    return real_fn ? real_fn(event) : 0;
+}
+
+Uint32 SDL_GetRelativeMouseState(int* x, int* y) {
+    using Fn = Uint32 (*)(int*, int*);
+    static Fn real_fn = (Fn)dlsym(RTLD_NEXT, "SDL_GetRelativeMouseState");
+    int rx = 0, ry = 0;
+    Uint32 buttons = real_fn ? real_fn(&rx, &ry) : 0;
+    if (g_isSomaProcess) {
+        if (g_pendingRelX != 0) { rx += g_pendingRelX; g_pendingRelX = 0; }
+        if (g_pendingRelY != 0) { ry += g_pendingRelY; g_pendingRelY = 0; }
+    }
+    if (x) *x = rx;
+    if (y) *y = ry;
+    return buttons;
+}
+
+int SDL_GL_SetSwapInterval(int interval) {
+    using Fn = int (*)(int);
+    static Fn real_fn = (Fn)dlsym(RTLD_NEXT, "SDL_GL_SetSwapInterval");
+    if (!g_isSomaProcess) return real_fn ? real_fn(interval) : 0;
+    if (g_xrOk) {
+        Log("SDL_GL_SetSwapInterval(%d) -> forcing 0 for OpenXR pacing", interval);
+        return real_fn ? real_fn(0) : 0;
+    }
+    return real_fn ? real_fn(interval) : 0;
+}
+
+void SDL_GL_SwapWindow(SDL_Window* window) {
+    using Fn = void (*)(SDL_Window*);
+    static Fn real_swap = (Fn)dlsym(RTLD_NEXT, "SDL_GL_SwapWindow");
+    if (!g_isSomaProcess) {
+        if (real_swap) real_swap(window);
+        return;
+    }
+    g_sdlWindow = window;
+
+    uint64_t n = ++g_frame;
+
+    GLint vp[4] = {0, 0, 0, 0};
+    glGetIntegerv(GL_VIEWPORT, vp);
+    if (vp[2] > 0 && vp[3] > 0) {
+        g_fullW = vp[2];
+        g_fullH = vp[3];
+    }
+
+    if (n == 1) {
+        const char* ver = (const char*)glGetString(GL_VERSION);
+        const char* ren = (const char*)glGetString(GL_RENDERER);
+        Log("First SDL_GL_SwapWindow: viewport=%dx%d | GL=%s | %s",
+            g_fullW, g_fullH, ver ? ver : "(null)", ren ? ren : "(null)");
+    }
+
+    if (!g_xrAttempted && !g_noXr) {
+        g_xrAttempted = true;
+        g_xrOk = g_xr.Init(Log);
+        Log("OpenXR Init result: %s", g_xrOk ? "OK" : "FAILED");
+        if (g_xrOk) {
+            using SetSwapFn = int (*)(int);
+            static SetSwapFn real_set_swap = (SetSwapFn)dlsym(RTLD_NEXT, "SDL_GL_SetSwapInterval");
+            if (real_set_swap) real_set_swap(0);
+        }
+    }
+
+    if (g_xrOk) {
+        UpdateControllerInput();
+
+        bool begun = g_xrFrameBegun;
+        g_xrFrameBegun = false;
+        if (!begun) begun = g_xr.BeginFrame();
+        if (begun) {
+            if (!g_firstInfoLogged) {
+                g_firstInfoLogged = true;
+                const xrs::EyeView& l = g_xr.View(0);
+                const xrs::EyeView& r = g_xr.View(1);
+                Log("First XR frame: viewport=%dx%d refresh=%.1fHz",
+                    g_fullW, g_fullH, g_xr.DisplayRefreshHz());
+                Log("  L valid=%d pos=(%.3f,%.3f,%.3f) fov=(%.3f,%.3f,%.3f,%.3f)",
+                    l.valid, l.pose.position.x, l.pose.position.y, l.pose.position.z,
+                    l.fov.angleLeft, l.fov.angleRight, l.fov.angleUp, l.fov.angleDown);
+                Log("  R valid=%d pos=(%.3f,%.3f,%.3f) fov=(%.3f,%.3f,%.3f,%.3f)",
+                    r.valid, r.pose.position.x, r.pose.position.y, r.pose.position.z,
+                    r.fov.angleLeft, r.fov.angleRight, r.fov.angleUp, r.fov.angleDown);
+            }
+
+            const bool useStereo = g_gameplayMode.load() && g_capturedMask == 3 && g_eyeFbo[0] && g_eyeFbo[1];
+            if (useStereo) {
+                g_xr.SubmitEye(0, g_eyeFbo[0], g_eyeW, g_eyeH);
+                g_xr.SubmitEye(1, g_eyeFbo[1], g_eyeW, g_eyeH);
+                CompositeMirror();
+            } else {
+                // Head-tracked 16:9 floating quad for intro screens, main menu, pause menu.
+                if (!g_menuQuadAnchored) AnchorMenuQuadInFrontOfHead();
+                const float aspect = (g_fullW > 0 && g_fullH > 0) ? (float)g_fullW / (float)g_fullH : (16.0f / 9.0f);
+                const float quadW = 2.0f;
+                const float quadH = quadW / aspect;
+                if ((g_capturedMask & 1) && g_eyeFbo[0]) {
+                    g_xr.SubmitQuad(g_eyeFbo[0], g_eyeW, g_eyeH, g_menuQuadPose, quadW, quadH);
+                } else if (g_fullW > 0 && g_fullH > 0) {
+                    g_xr.SubmitQuad(0, g_fullW, g_fullH, g_menuQuadPose, quadW, quadH);
+                }
+            }
+        }
+        g_xr.EndFrame();
+    } else if (g_sbsFallback && g_capturedMask == 3) {
+        CompositeSideBySide();
+    }
+
+    g_capturedMask = 0;
+    g_rendered3DThisFrame = false;
+
+    if ((n % 120) == 0) {
+        Log("heartbeat frame=%llu mode=%s render=%llu stereo=%llu setProj=%llu xrReady=%d",
+            (unsigned long long)n,
+            g_gameplayMode.load() ? "GAMEPLAY" : "MENU_QUAD",
+            (unsigned long long)g_renderCalls.load(),
+            (unsigned long long)g_stereoFrames.load(),
+            (unsigned long long)g_setProjCalls.load(),
+            g_xr.Ready() ? 1 : 0);
+    }
+
+    if (real_swap) real_swap(window);
+}
+
+} // extern "C"
