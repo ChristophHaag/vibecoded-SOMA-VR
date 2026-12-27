@@ -15,14 +15,23 @@ void SetEnabled(bool enabled);
 // so constrained joints (drawers, doors, levers, wheels) are never hijacked.
 void SetGrabStateActive(bool active);
 
-// Called once per rendered VR frame with the right hand's world-space palm grip position
-// and row-major 3x3 orientation matrix. Drives any latched held Newton body in 6DOF.
-void Tick(bool handValid, const float handPos[3], const float handRotRM[9], bool grabHeld);
+// Called once per rendered VR frame with both hands' world-space palm grip poses.
+// Supports single-hand 6DOF carrying/rotating/throwing and two-handed carry/stabilization.
+// Returns bitmask of hands that newly latched this frame (bit 0 = left, bit 1 = right) for haptics.
+int Tick(const bool handValid[2],
+         const float handPos[2][3],
+         const float handRotRM[2][9],
+         const bool grabHeld[2]);
 
-// Returns true if a physics body is currently latched and carried by the VR hand.
+// Pass the focused entity's name from d_GetClosestEntity so newly latched items can
+// match Windows authored grips from source/authored_grips_el.inc.
+void NoteFocusedEntityName(const char* name);
+
+// Returns true if a physics body is currently latched and carried by the VR hand(s).
 bool IsHolding();
 
-// If holding a body, writes estimated finger curl (0..1) around the held body's size.
-bool GetHeldFingerCurl(float outCurl[5]);
+// If hand (0=left, 1=right) is holding the body, writes finger curl (0..1) around it
+// (using authored grip curls from source/authored_grips_el.inc when available).
+bool GetHeldFingerCurl(int hand, float outCurl[5]);
 
 } // namespace vrphys

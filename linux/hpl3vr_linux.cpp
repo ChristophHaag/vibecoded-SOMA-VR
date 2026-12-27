@@ -488,7 +488,10 @@ static bool                g_handAimEnabled = true;
 static bool                g_handAimValid   = false;
 static float               g_handAimOrigin[3] = {};
 static float               g_handAimDir[3]    = {0.0f, 0.0f, -1.0f};
+static float               g_handPalmPos[3]   = {};
+static bool                g_handPalmValid    = false;
 static bool                g_aimHasTarget     = false;
+static bool                g_aimDirectTouch   = false;
 static float               g_aimHitDist       = 1.5f;
 static int                 g_handAimLogs      = 0;
 
@@ -651,13 +654,15 @@ static bool d_GetClosestEntity(const float* avStart, const float* avDir,
                                bool abCheckLOS, void* apOut) {
     if (g_handAimEnabled && alInteractType == 0 && avStart && avDir && apOut &&
         g_xrOk && g_xr.Ready() && g_gameplayMode.load()) {
-        bool valid = false;
-        float origin[3], dir[3], camBase[3];
+        bool valid = false, palmValid = false;
+        float origin[3], dir[3], palm[3], camBase[3];
         {
             std::lock_guard<std::mutex> lk(g_aimMutex);
-            valid = g_handAimValid;
-            std::memcpy(origin, g_handAimOrigin, sizeof(origin));
-            std::memcpy(dir, g_handAimDir, sizeof(dir));
+            valid     = g_handAimValid;
+            palmValid = g_handPalmValid;
+            std::memcpy(origin,  g_handAimOrigin, sizeof(origin));
+            std::memcpy(dir,     g_handAimDir,    sizeof(dir));
+            std::memcpy(palm,    g_handPalmPos,   sizeof(palm));
             std::memcpy(camBase, g_curCamBasePos, sizeof(camBase));
         }
         if (valid) {
@@ -665,20 +670,46 @@ static bool d_GetClosestEntity(const float* avStart, const float* avDir,
             float dy = avStart[1] - camBase[1];
             float dz = avStart[2] - camBase[2];
             if (dx * dx + dy * dy + dz * dz < 0.75f * 0.75f) {
-                bool hit = o_GetClosestEntity(origin, dir, afMaxDist, alInteractType, abCheckLOS, apOut);
+                bool hit = false;
+                bool directTouch = false;
+                // 1) Prioritize direct physical hand proximity touch (<= 0.16m from palm)
+                if (palmValid) {
+                    float touchStart[3] = {
+                        palm[0] - dir[0] * 0.04f,
+                        palm[1] - dir[1] * 0.04f,
+                        palm[2] - dir[2] * 0.04f
+                    };
+                    if (o_GetClosestEntity(touchStart, dir, std::min(afMaxDist, 0.18f),
+                                           alInteractType, abCheckLOS, apOut)) {
+                        hit = true;
+                        directTouch = true;
+                    }
+                }
+                // 2) Fallback to right-hand 3D laser raycast
+                if (!hit) {
+                    hit = o_GetClosestEntity(origin, dir, afMaxDist, alInteractType, abCheckLOS, apOut);
+                }
+
                 float hitDist = std::min(afMaxDist, 1.5f);
                 if (hit) {
                     float d = *(const float*)((const uint8_t*)apOut + 0x10);
-                    if (std::isfinite(d) && d > 0.02f && d <= afMaxDist) hitDist = d;
+                    if (std::isfinite(d) && d > 0.01f && d <= afMaxDist) hitDist = d;
+                    void* ent = *(void**)((uint8_t*)apOut + 0x20);
+                    const char* ename = ent ? *(const char* const*)((const uint8_t*)ent + 0xb0) : nullptr;
+                    vrphys::NoteFocusedEntityName(ename);
+                } else {
+                    vrphys::NoteFocusedEntityName(nullptr);
                 }
                 {
                     std::lock_guard<std::mutex> lk(g_aimMutex);
-                    g_aimHasTarget = hit;
-                    g_aimHitDist   = hitDist;
+                    g_aimHasTarget   = hit;
+                    g_aimDirectTouch = directTouch;
+                    g_aimHitDist     = hitDist;
                 }
                 if (g_handAimLogs < 4 && hit) {
                     ++g_handAimLogs;
-                    Log("Hand aim hit interactable at dist=%.2fm (max=%.2fm)", hitDist, afMaxDist);
+                    Log("Hand %s hit interactable at dist=%.2fm (max=%.2fm)",
+                        directTouch ? "touch" : "aim", hitDist, afMaxDist);
                 }
                 return hit;
             }
@@ -726,8 +757,10 @@ static void d_RenderScene(void* self, float frameTime, void* frustum, void* worl
             }
             hfi.trigger[0] = in.triggerL; hfi.trigger[1] = in.triggerR;
             hfi.grip[0]    = in.gripL;    hfi.grip[1]    = in.gripR;
-            if (vrphys::GetHeldFingerCurl(hfi.curlOverride[1])) {
-                hfi.curlOverrideValid[1] = true;
+            for (int h = 0; h < 2; ++h) {
+                if (vrphys::GetHeldFingerCurl(h, hfi.curlOverride[h])) {
+                    hfi.curlOverrideValid[h] = true;
+                }
             }
 
             vrhands::AimRayVisual ray{};
@@ -736,7 +769,7 @@ static void d_RenderScene(void* self, float frameTime, void* frustum, void* worl
             bool hideLaser = (pState >= 1 && pState <= 7) || pState == 10;
             if (g_handAimEnabled && !vrphys::IsHolding() && !hideLaser) {
                 std::lock_guard<std::mutex> lk(g_aimMutex);
-                if (g_handAimValid) {
+                if (g_handAimValid && (inTerminalState || !g_aimDirectTouch)) {
                     ray.active    = true;
                     ray.hasTarget = inTerminalState ? false : g_aimHasTarget;
                     ray.length    = inTerminalState ? 2.0f : g_aimHitDist;
@@ -1106,12 +1139,25 @@ static void d_RenderViewport(void* scene, void* viewport, float frameTime, uint3
                 g_handAimValid = false;
             }
 
-            float gripPos[3], gripRot[9];
-            bool gripOk = in.handValid[1] &&
-                          vrhands::GetHandGripWorld(1, in.handPose[1], viewBasePos, baseYaw,
-                                                    g_xrOrigin, g_worldScale, gripPos, gripRot);
+            bool  gripValid[2] = { false, false };
+            float gripPos[2][3] = {};
+            float gripRot[2][9] = {};
+            for (int h = 0; h < 2; ++h) {
+                gripValid[h] = in.handValid[h] &&
+                               vrhands::GetHandGripWorld(h, in.handPose[h], viewBasePos, baseYaw,
+                                                         g_xrOrigin, g_worldScale, gripPos[h], gripRot[h]);
+            }
+            {
+                std::lock_guard<std::mutex> lk(g_aimMutex);
+                g_handPalmValid = gripValid[1];
+                if (gripValid[1]) std::memcpy(g_handPalmPos, gripPos[1], sizeof(g_handPalmPos));
+            }
+            const bool grabHeld[2] = {
+                (in.gripL > 0.45f) || (in.triggerL > 0.45f),
+                (in.triggerR > 0.35f) || (in.gripR > 0.45f)
+            };
             vrphys::SetEnabled(true);
-            vrphys::Tick(gripOk, gripPos, gripRot, in.triggerR > 0.35f || in.gripR > 0.45f);
+            int latchedMask = vrphys::Tick(gripValid, gripPos, gripRot, grabHeld);
 
             // Sample real SOMA scene lighting at each tracked hand for natural shading.
             if (p_GetLightLevel) {
@@ -1128,7 +1174,7 @@ static void d_RenderViewport(void* scene, void* viewport, float frameTime, uint3
                 }
             }
 
-            // Controller haptics on rising interactable hover and physics grab latch.
+            // Controller haptics on rising interactable hover and primary/secondary grab latch.
             bool curHover = false;
             {
                 std::lock_guard<std::mutex> lk(g_aimMutex);
@@ -1138,9 +1184,8 @@ static void d_RenderViewport(void* scene, void* viewport, float frameTime, uint3
             if (curHover && !g_prevAimHover && !curHold) {
                 g_xr.PulseHaptic(1, 0.18f, 0.018f);
             }
-            if (curHold && !g_prevPhysHold) {
-                g_xr.PulseHaptic(1, 0.45f, 0.040f);
-            }
+            if (latchedMask & 1) g_xr.PulseHaptic(0, 0.40f, 0.035f);
+            if (latchedMask & 2) g_xr.PulseHaptic(1, 0.45f, 0.040f);
             g_prevAimHover = curHover;
             g_prevPhysHold = curHold;
         }

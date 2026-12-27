@@ -14,7 +14,7 @@ all: $(TARGET)
 $(TARGET): $(OBJS)
 	$(CXX) $(LDFLAGS) -o $@ $^ $(LIBS)
 
-%.o: %.cpp xr_session.h inline_hook.h vr_hands.h vr_physics.h vr_comfort.h
+%.o: %.cpp xr_session.h inline_hook.h vr_hands.h vr_physics.h vr_comfort.h ../source/authored_grips_el.inc
 	$(CXX) $(CXXFLAGS) -c -o $@ $<
 
 audio_s.o: ../source/audio_s.c audio_deps_linux.h

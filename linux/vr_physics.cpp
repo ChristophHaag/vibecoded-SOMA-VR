@@ -3,11 +3,61 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cctype>
 #include <cmath>
+#include <cstdint>
 #include <cstring>
 #include <ctime>
 #include <dlfcn.h>
 #include <mutex>
+
+// Direct reuse of Windows authored item grip table (source/authored_grips_el.inc)
+// with zero modifications to the Windows source file.
+namespace authored_grips {
+using i32 = int32_t;
+using u32 = uint32_t;
+typedef struct {
+    char  name[96];
+    i32   hand, kind;
+    float rotation[9], fraction[3], joint[5][4];
+} S26EJGrip;
+
+static int h576c_ci_streq(const char* a, const char* b) {
+    if (!a || !b) return 0;
+    while (*a && *b) {
+        if (std::tolower((unsigned char)*a) != std::tolower((unsigned char)*b)) return 0;
+        ++a; ++b;
+    }
+    return (*a == '\0' && *b == '\0') ? 1 : 0;
+}
+
+#include "../source/authored_grips_el.inc"
+
+static const S26EJGrip* FindAnyKind(int hand, const char* entityName) {
+    if (!entityName || !entityName[0]) return nullptr;
+    for (int kind = 0; kind < 3; ++kind) {
+        if (const S26EJGrip* g = s26el_default_grip(hand, kind, entityName)) return g;
+    }
+    // Also match when SOMA appends numeric instance suffixes (e.g. "powerpack_1_2" or "Phone_1")
+    for (u32 i = 0; i < sizeof(g_s26elDefaultGrips) / sizeof(g_s26elDefaultGrips[0]); ++i) {
+        const S26EJGrip* e = &g_s26elDefaultGrips[i];
+        if (e->hand != hand) continue;
+        size_t nlen = std::strlen(e->name);
+        if (nlen == 0 || std::strchr(e->name, '@')) continue;
+        bool prefixMatch = true;
+        for (size_t k = 0; k < nlen; ++k) {
+            if (std::tolower((unsigned char)entityName[k]) != std::tolower((unsigned char)e->name[k])) {
+                prefixMatch = false;
+                break;
+            }
+        }
+        if (prefixMatch && (entityName[nlen] == '\0' || entityName[nlen] == '_')) {
+            return e;
+        }
+    }
+    return nullptr;
+}
+} // namespace authored_grips
 
 namespace vrphys {
 
@@ -58,6 +108,17 @@ static float  g_prevHandPos[3] = {};
 static double g_prevTickTime = 0.0;
 static double g_latchTime = 0.0;
 static float  g_heldRadius = 0.06f;
+
+// Two-handed carry state (secondary hand joins primary hand on heavy/large objects)
+static int    g_primaryHand = 1;
+static bool   g_twoHandActive = false;
+static float  g_twoHandMidOffset[3] = {};
+static float  g_twoHandRelRot[9] = {1,0,0, 0,1,0, 0,0,1};
+
+// Authored grip match (from source/authored_grips_el.inc)
+static std::mutex g_focusNameMutex;
+static char       g_focusedName[128] = {};
+static const authored_grips::S26EJGrip* g_activeAuthoredGrip = nullptr;
 
 static constexpr float  kMinHorizForce = 0.4f;  // N (mass-independent threshold)
 static constexpr double kLatchSeconds  = 0.04;  // sustained horizontal drive before latching
@@ -192,12 +253,24 @@ bool InstallHooks(LogFn logFn) {
     return okF && okV;
 }
 
+void NoteFocusedEntityName(const char* name) {
+    std::lock_guard<std::mutex> lk(g_focusNameMutex);
+    if (name && name[0]) {
+        std::strncpy(g_focusedName, name, sizeof(g_focusedName) - 1);
+        g_focusedName[sizeof(g_focusedName) - 1] = '\0';
+    } else {
+        g_focusedName[0] = '\0';
+    }
+}
+
 void SetEnabled(bool enabled) {
     if (!enabled && g_enabled.load(std::memory_order_relaxed)) {
         g_heldBody.store(nullptr, std::memory_order_release);
         g_wantVelValid.store(false, std::memory_order_release);
         g_relRotValid = false;
         g_prevHandValid = false;
+        g_twoHandActive = false;
+        g_activeAuthoredGrip = nullptr;
     }
     g_enabled.store(enabled, std::memory_order_release);
 }
@@ -209,15 +282,51 @@ void SetGrabStateActive(bool active) {
         g_wantVelValid.store(false, std::memory_order_release);
         g_relRotValid = false;
         g_prevHandValid = false;
+        g_twoHandActive = false;
+        g_activeAuthoredGrip = nullptr;
         if (held && g_log) g_log("VR physics: released held body %p (left Grab state)", held);
         std::lock_guard<std::mutex> lk(g_candMutex);
         for (int i = 0; i < 16; ++i) g_cands[i] = {};
     }
 }
 
-void Tick(bool handValid, const float handPos[3], const float handRotRM[9], bool grabHeld) {
-    g_grabHeld.store(grabHeld, std::memory_order_relaxed);
-    if (!g_enabled.load(std::memory_order_acquire) || !o_SetVelocity || !p_GetMatrix) return;
+// Build an orthonormal row-major 3x3 basis from two hands (X = primary->secondary axis,
+// Y = blended hand up orthogonalized, Z = cross(X, Y)).
+static bool BuildTwoHandBasis(const float p0[3], const float p1[3],
+                              const float r0[9], const float r1[9],
+                              float outRot[9]) {
+    float ax[3] = { p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2] };
+    float len = std::sqrt(ax[0]*ax[0] + ax[1]*ax[1] + ax[2]*ax[2]);
+    if (len < 0.05f) return false;
+    ax[0] /= len; ax[1] /= len; ax[2] /= len;
+
+    // Average local up (column 1 of row-major r0, r1)
+    float up[3] = { r0[1] + r1[1], r0[4] + r1[4], r0[7] + r1[7] };
+    float d = up[0]*ax[0] + up[1]*ax[1] + up[2]*ax[2];
+    up[0] -= d*ax[0]; up[1] -= d*ax[1]; up[2] -= d*ax[2];
+    float ulen = std::sqrt(up[0]*up[0] + up[1]*up[1] + up[2]*up[2]);
+    if (ulen < 1e-4f) { up[0] = 0.0f; up[1] = 1.0f; up[2] = 0.0f; ulen = 1.0f; }
+    up[0] /= ulen; up[1] /= ulen; up[2] /= ulen;
+
+    float az[3] = {
+        ax[1]*up[2] - ax[2]*up[1],
+        ax[2]*up[0] - ax[0]*up[2],
+        ax[0]*up[1] - ax[1]*up[0]
+    };
+    outRot[0] = ax[0]; outRot[1] = up[0]; outRot[2] = az[0];
+    outRot[3] = ax[1]; outRot[4] = up[1]; outRot[5] = az[1];
+    outRot[6] = ax[2]; outRot[7] = up[2]; outRot[8] = az[2];
+    return true;
+}
+
+int Tick(const bool handValid[2],
+         const float handPos[2][3],
+         const float handRotRM[2][9],
+         const bool grabHeld[2]) {
+    int latchedMask = 0;
+    const bool anyGrab = grabHeld[0] || grabHeld[1];
+    g_grabHeld.store(anyGrab, std::memory_order_relaxed);
+    if (!g_enabled.load(std::memory_order_acquire) || !o_SetVelocity || !p_GetMatrix) return 0;
 
     const double now = NowSec();
     const void* held = g_heldBody.load(std::memory_order_acquire);
@@ -226,7 +335,6 @@ void Tick(bool handValid, const float handPos[3], const float handRotRM[9], bool
     if (!held) {
         const void* latchBody = nullptr;
         float latchHoriz = 0.0f;
-        double latchDur = 0.0;
         {
             std::lock_guard<std::mutex> lk(g_candMutex);
             int best = -1;
@@ -248,14 +356,15 @@ void Tick(bool handValid, const float handPos[3], const float handRotRM[9], bool
                 }
                 c.seen = false;
             }
-            if (best >= 0 && grabHeld) {
+            if (best >= 0 && anyGrab) {
                 latchBody  = g_cands[best].body;
                 latchHoriz = g_cands[best].horiz;
-                latchDur   = g_cands[best].heldSec;
                 for (int i = 0; i < 16; ++i) g_cands[i] = {};
             }
         }
         if (latchBody) {
+            g_primaryHand = (grabHeld[1] && handValid[1]) ? 1 : (handValid[0] ? 0 : 1);
+            g_twoHandActive = false;
             g_heldBody.store(latchBody, std::memory_order_release);
             g_heldSawForce.store(1, std::memory_order_release);
             g_heldQuietSince = now;
@@ -263,11 +372,22 @@ void Tick(bool handValid, const float handPos[3], const float handRotRM[9], bool
             g_relRotValid = false;
             g_prevHandValid = false;
             held = latchBody;
+            latchedMask |= (1 << g_primaryHand);
+
+            // Check shared authored grip catalog (source/authored_grips_el.inc)
+            char ename[128] = {};
+            {
+                std::lock_guard<std::mutex> lk(g_focusNameMutex);
+                std::memcpy(ename, g_focusedName, sizeof(ename));
+            }
+            g_activeAuthoredGrip = authored_grips::FindAnyKind(g_primaryHand, ename);
+
             float mass = 0, ix = 0, iy = 0, iz = 0;
             p_GetMass(held, &mass, &ix, &iy, &iz);
             if (g_log) {
-                g_log("VR physics: latched held body %p (%.2f kg, %.1f N for %.2fs)",
-                      held, mass, latchHoriz, latchDur);
+                g_log("VR physics: latched body %p (hand=%d %.2f kg, %.1f N, item='%s', authoredGrip=%s)",
+                      held, g_primaryHand, mass, latchHoriz, ename,
+                      g_activeAuthoredGrip ? g_activeAuthoredGrip->name : "none");
             }
         }
     } else {
@@ -275,27 +395,30 @@ void Tick(bool handValid, const float handPos[3], const float handRotRM[9], bool
         for (int i = 0; i < 16; ++i) g_cands[i].seen = false;
     }
 
-    // 2) Release check: when engine stops driving body (or trigger released)
+    // 2) Release check: when engine stops driving body (or all grab buttons released)
     if (held) {
         if (g_heldSawForce.exchange(0, std::memory_order_acq_rel)) {
             g_heldQuietSince = now;
-        } else if (!grabHeld || (now - g_heldQuietSince) > kQuietSeconds) {
+        } else if (!anyGrab || (now - g_heldQuietSince) > kQuietSeconds) {
             if (g_log) g_log("VR physics: released held body %p", held);
             g_heldBody.store(nullptr, std::memory_order_release);
             g_wantVelValid.store(false, std::memory_order_release);
             g_relRotValid = false;
             g_prevHandValid = false;
-            return;
+            g_twoHandActive = false;
+            g_activeAuthoredGrip = nullptr;
+            return latchedMask;
         }
     }
 
-    if (!held || !handValid || !handPos || !handRotRM) return;
+    const int pri = g_primaryHand;
+    const int sec = 1 - pri;
+    if (!held || !handValid[pri]) return latchedMask;
 
     // 3) Read held body's current 4x4 column-major Newton matrix
     float bm[16];
     p_GetMatrix(held, bm);
     float bx = bm[12], by = bm[13], bz = bm[14];
-    // Convert Newton column-major 3x3 to row-major 3x3
     float bodyRot[9] = {
         bm[0], bm[4], bm[8],
         bm[1], bm[5], bm[9],
@@ -303,12 +426,41 @@ void Tick(bool handValid, const float handPos[3], const float handRotRM[9], bool
     };
 
     if (!g_relRotValid) {
-        // Preserve natural grab angle: relRot = handRot^T * bodyRot
-        Mul3x3ATB(handRotRM, bodyRot, g_relRot);
+        if (g_activeAuthoredGrip) {
+            std::memcpy(g_relRot, g_activeAuthoredGrip->rotation, sizeof(g_relRot));
+        } else {
+            Mul3x3ATB(handRotRM[pri], bodyRot, g_relRot);
+        }
         g_relRotValid = true;
     }
 
-    // Estimate object half-extent for finger curl feedback
+    // Secondary hand joins for two-handed carry/stabilization when gripping near held body
+    bool wantTwoHand = handValid[sec] && grabHeld[sec];
+    if (wantTwoHand && !g_twoHandActive) {
+        float dx = handPos[sec][0] - bx, dy = handPos[sec][1] - by, dz = handPos[sec][2] - bz;
+        if (dx*dx + dy*dy + dz*dz < 0.45f * 0.45f) {
+            float twoBasis[9];
+            if (BuildTwoHandBasis(handPos[pri], handPos[sec], handRotRM[pri], handRotRM[sec], twoBasis)) {
+                float mid[3] = {
+                    0.5f * (handPos[pri][0] + handPos[sec][0]),
+                    0.5f * (handPos[pri][1] + handPos[sec][1]),
+                    0.5f * (handPos[pri][2] + handPos[sec][2])
+                };
+                g_twoHandMidOffset[0] = bx - mid[0];
+                g_twoHandMidOffset[1] = by - mid[1];
+                g_twoHandMidOffset[2] = bz - mid[2];
+                Mul3x3ATB(twoBasis, bodyRot, g_twoHandRelRot);
+                g_twoHandActive = true;
+                latchedMask |= (1 << sec);
+                if (g_log) g_log("VR physics: secondary hand %d joined two-hand carry", sec);
+            }
+        }
+    } else if (!wantTwoHand && g_twoHandActive) {
+        g_twoHandActive = false;
+        Mul3x3ATB(handRotRM[pri], bodyRot, g_relRot);
+    }
+
+    // Estimate object half-extent for fallback finger curl
     if (p_GetAABB) {
         alignas(16) float p0[4] = {}, p1[4] = {};
         p_GetAABB(held, p0, p1);
@@ -319,27 +471,44 @@ void Tick(bool handValid, const float handPos[3], const float handRotRM[9], bool
         g_heldRadius = std::max(0.025f, std::min(0.12f, smallest));
     }
 
-    // 4) Feed-forward + spring linear velocity toward right-hand grip centre
+    // Compute target position & desired orientation (single-hand vs two-hand)
+    float targetPos[3] = { handPos[pri][0], handPos[pri][1], handPos[pri][2] };
+    float desiredRot[9];
+    if (g_twoHandActive) {
+        targetPos[0] = 0.5f * (handPos[pri][0] + handPos[sec][0]) + g_twoHandMidOffset[0];
+        targetPos[1] = 0.5f * (handPos[pri][1] + handPos[sec][1]) + g_twoHandMidOffset[1];
+        targetPos[2] = 0.5f * (handPos[pri][2] + handPos[sec][2]) + g_twoHandMidOffset[2];
+        float twoBasis[9];
+        if (BuildTwoHandBasis(handPos[pri], handPos[sec], handRotRM[pri], handRotRM[sec], twoBasis)) {
+            Mul3x3(twoBasis, g_twoHandRelRot, desiredRot);
+        } else {
+            Mul3x3(handRotRM[pri], g_relRot, desiredRot);
+        }
+    } else {
+        Mul3x3(handRotRM[pri], g_relRot, desiredRot);
+    }
+
+    // 4) Feed-forward + spring linear velocity toward grip target
     float dt = (g_prevTickTime > 0.0) ? (float)(now - g_prevTickTime) : (1.0f / 60.0f);
     dt = std::max(1e-4f, std::min(0.1f, dt));
     float hvx = 0.0f, hvy = 0.0f, hvz = 0.0f;
     if (g_prevHandValid) {
-        hvx = (handPos[0] - g_prevHandPos[0]) / dt;
-        hvy = (handPos[1] - g_prevHandPos[1]) / dt;
-        hvz = (handPos[2] - g_prevHandPos[2]) / dt;
+        hvx = (targetPos[0] - g_prevHandPos[0]) / dt;
+        hvy = (targetPos[1] - g_prevHandPos[1]) / dt;
+        hvz = (targetPos[2] - g_prevHandPos[2]) / dt;
     }
-    g_prevHandPos[0] = handPos[0];
-    g_prevHandPos[1] = handPos[1];
-    g_prevHandPos[2] = handPos[2];
+    g_prevHandPos[0] = targetPos[0];
+    g_prevHandPos[1] = targetPos[1];
+    g_prevHandPos[2] = targetPos[2];
     g_prevHandValid = true;
     g_prevTickTime = now;
 
     const float ramp = std::min(1.0f, std::max(0.15f, (float)((now - g_latchTime) / 0.15)));
     constexpr float kApproach = 10.0f;
     constexpr float kMaxSpeed = 14.0f;
-    float vx = (handPos[0] - bx) * (kApproach * ramp) + hvx;
-    float vy = (handPos[1] - by) * (kApproach * ramp) + hvy;
-    float vz = (handPos[2] - bz) * (kApproach * ramp) + hvz;
+    float vx = (targetPos[0] - bx) * (kApproach * ramp) + hvx;
+    float vy = (targetPos[1] - by) * (kApproach * ramp) + hvy;
+    float vz = (targetPos[2] - bz) * (kApproach * ramp) + hvz;
     float sp = std::sqrt(vx * vx + vy * vy + vz * vz);
     if (sp > kMaxSpeed) {
         float s = kMaxSpeed / sp;
@@ -350,13 +519,10 @@ void Tick(bool handValid, const float handPos[3], const float handRotRM[9], bool
     alignas(16) float vel[4] = { vx, vy, vz, 0.0f };
     o_SetVelocity(held, vel);
 
-    // 5) 6DOF wrist orientation tracking via angular velocity
+    // 5) 6DOF orientation tracking via angular velocity
     if (p_SetOmega) {
-        float desiredRot[9], errRot[9];
-        Mul3x3(handRotRM, g_relRot, desiredRot);
-        Mul3x3ABT(desiredRot, bodyRot, errRot); // R_err = R_desired * R_body^T
-
-        // Rotation vector from skew-symmetric part of R_err: 0.5 * (R - R^T)
+        float errRot[9];
+        Mul3x3ABT(desiredRot, bodyRot, errRot);
         float wx = 0.5f * (errRot[7] - errRot[5]);
         float wy = 0.5f * (errRot[2] - errRot[6]);
         float wz = 0.5f * (errRot[3] - errRot[1]);
@@ -371,15 +537,30 @@ void Tick(bool handValid, const float handPos[3], const float handRotRM[9], bool
         alignas(16) float omega[4] = { wx, wy, wz, 0.0f };
         p_SetOmega(held, omega);
     }
+    return latchedMask;
 }
 
 bool IsHolding() {
     return g_heldBody.load(std::memory_order_acquire) != nullptr;
 }
 
-bool GetHeldFingerCurl(float outCurl[5]) {
-    if (!IsHolding() || !outCurl) return false;
-    // Map held object half-extent (2.5 cm .. 12 cm) -> natural grasp curl (0.85 .. 0.35).
+bool GetHeldFingerCurl(int hand, float outCurl[5]) {
+    if (!IsHolding() || !outCurl || hand < 0 || hand > 1) return false;
+    if (hand != g_primaryHand && !g_twoHandActive) return false;
+
+    if (hand == g_primaryHand && g_activeAuthoredGrip) {
+        // Use exact authored finger curls from source/authored_grips_el.inc
+        bool anyNonZero = false;
+        for (int f = 0; f < 5; ++f) {
+            float sum = 0.0f;
+            for (int d = 0; d < 4; ++d) sum += g_activeAuthoredGrip->joint[f][d];
+            outCurl[f] = std::max(0.0f, std::min(1.0f, sum * 0.25f));
+            if (outCurl[f] > 0.01f) anyNonZero = true;
+        }
+        if (anyNonZero) return true;
+    }
+
+    // Fallback: map held object half-extent (2.5 cm .. 12 cm) -> natural grasp curl (0.85 .. 0.35).
     float t = (g_heldRadius - 0.025f) / (0.12f - 0.025f);
     t = std::max(0.0f, std::min(1.0f, t));
     float c = 0.85f - 0.50f * t;
