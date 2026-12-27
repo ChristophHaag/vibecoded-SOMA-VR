@@ -426,6 +426,9 @@ using PFN_SetCameraPosAdd   = void (*)(void* player, int type, const float* pos)
 using PFN_RunGlobalFunc     = bool (*)(const void* objStr, const void* clsStr, const void* fnStr);
 using PFN_PostEffectActive  = void (*)(void* self, bool active);
 using PFN_PostEffectRender  = void* (*)(void* self, void* inputTex, void* tempFbo);
+using PFN_CreateLogicTimer  = void* (*)(void* system, unsigned int rate);
+using PFN_NewtonSetLinDamp  = void (*)(const void* body, float damp);
+using PFN_NewtonSetAngDamp  = void (*)(const void* body, const float* damp);
 using PFN_MeshIsVisible     = bool (*)(void* meshEntity);
 using PFN_GetLightLevel     = float (*)(const float* pos, void* skipLight, float radiusAdd);
 
@@ -449,6 +452,11 @@ static PFN_RunGlobalFunc     o_RunGlobalFunc     = nullptr;
 static PFN_PostEffectActive  o_PostChromAb       = nullptr;
 static PFN_PostEffectActive  o_PostVideoDist     = nullptr;
 static PFN_PostEffectRender  o_PostImageTrail    = nullptr;
+static PFN_CreateLogicTimer  o_CreateLogicTimer  = nullptr;
+static PFN_NewtonSetLinDamp  o_NewtonSetLinDamp  = nullptr;
+static PFN_NewtonSetAngDamp  o_NewtonSetAngDamp  = nullptr;
+static bool                  g_simRate120Active  = false;
+static uint32_t              g_logicTimerCount   = 0;
 static PFN_PlayerGetCharBody p_PlayerGetCharBody = nullptr;
 static PFN_CharBodyAddYaw    p_CharBodyAddYaw    = nullptr;
 static PFN_MeshIsVisible     p_MeshIsVisible     = nullptr;
@@ -686,6 +694,42 @@ static void d_EntitySetMatrix(void* entity, const float* mtx) {
     o_EntitySetMatrix(entity, mtx);
 }
 
+static float HalfDampingFor120Hz(float d) {
+    // Exact stable form from source/simulation_rate_gd.h: 1 - sqrt(1 - d) = d / (1 + sqrt(1 - d)).
+    if (!(d > 0.0f && d < 1.0f)) return d;
+    return d / (1.0f + std::sqrt(1.0f - d));
+}
+
+static void* d_CreateLogicTimer(void* system, unsigned int rate) {
+    if (g_logicTimerCount++ == 0 && rate == 60u && g_cfg.simRate == 120) {
+        void* t = o_CreateLogicTimer(system, 120u);
+        if (t) {
+            g_simRate120Active = true;
+            Log("Experimental 120 Hz simulation active: cSystem::CreateLogicTimer(60 -> 120)");
+            return t;
+        }
+    }
+    return o_CreateLogicTimer(system, rate);
+}
+
+static void d_NewtonSetLinDamp(const void* body, float damp) {
+    if (g_simRate120Active) damp = HalfDampingFor120Hz(damp);
+    o_NewtonSetLinDamp(body, damp);
+}
+
+static void d_NewtonSetAngDamp(const void* body, const float* damp) {
+    if (g_simRate120Active && damp) {
+        float adj[3] = {
+            HalfDampingFor120Hz(damp[0]),
+            HalfDampingFor120Hz(damp[1]),
+            HalfDampingFor120Hz(damp[2])
+        };
+        o_NewtonSetAngDamp(body, adj);
+        return;
+    }
+    o_NewtonSetAngDamp(body, damp);
+}
+
 static void d_PostChromAb(void* self, bool active) {
     o_PostChromAb(self, (g_xrOk && g_cfg.hideDistortion) ? false : active);
 }
@@ -773,6 +817,9 @@ static bool d_RunGlobalFunc(const void* objStr, const void* clsStr, const void* 
                 if (fn[0] == 'M' || fn[0] == 'L') g_gameplayMode.store(false);
                 else if (fn[0] == 'G')            g_gameplayMode.store(true);
                 return true;
+            }
+            if (std::strcmp(obj, "VRSIMRATE") == 0) {
+                return g_simRate120Active;
             }
             if (std::strcmp(obj, "VRINPUT") == 0) {
                 if (std::strcmp(fn, "NATIVE") == 0 || std::strcmp(fn, "GAMEPAD_AIM") == 0) return false;
@@ -1552,6 +1599,14 @@ static void InstallEngineHooks() {
             (void*)d_PostVideoDist, (void**)&o_PostVideoDist);
     install("_ZN3hpl22cPostEffect_ImageTrail12RenderEffectEPNS_8iTextureEPNS_12iFrameBufferE",
             (void*)d_PostImageTrail, (void**)&o_PostImageTrail);
+    if (g_cfg.simRate == 120) {
+        install("_ZN3hpl7cSystem16CreateLogicTimerEj",
+                (void*)d_CreateLogicTimer, (void**)&o_CreateLogicTimer);
+        install("NewtonBodySetLinearDamping",
+                (void*)d_NewtonSetLinDamp, (void**)&o_NewtonSetLinDamp);
+        install("NewtonBodySetAngularDamping",
+                (void*)d_NewtonSetAngDamp, (void**)&o_NewtonSetAngDamp);
+    }
 
     p_gpBase            = (void**)dlsym(RTLD_DEFAULT, "gpBase");
     p_PlayerGetCharBody = (PFN_PlayerGetCharBody)dlsym(RTLD_DEFAULT, "_ZN10cLuxPlayer16GetCharacterBodyEv");
@@ -2176,7 +2231,7 @@ void SDL_GL_SwapWindow(SDL_Window* window) {
             if (useStereo) {
                 g_xr.SubmitEye(0, g_eyeFbo[0], g_eyeW, g_eyeH);
                 g_xr.SubmitEye(1, g_eyeFbo[1], g_eyeW, g_eyeH);
-                CompositeMirror();
+                if (g_cfg.desktopMirror) CompositeMirror();
             } else {
                 // Head-tracked 16:9 floating quad for intro screens, main menu, pause menu.
                 if (!g_menuQuadAnchored) AnchorMenuQuadInFrontOfHead();

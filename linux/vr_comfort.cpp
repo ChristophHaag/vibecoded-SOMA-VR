@@ -118,6 +118,11 @@ static void ParseIniFile(const char* path, Settings& s, void (*logFn)(const char
             s.hideDistortion = (std::atoi(val) != 0); ++count;
         } else if (std::strcmp(p, "SMAA") == 0) {
             s.smaa = (std::atoi(val) != 0); ++count;
+        } else if (std::strcmp(p, "DesktopMirror") == 0) {
+            s.desktopMirror = (std::atoi(val) != 0); ++count;
+        } else if (std::strcmp(p, "SimRate") == 0 || std::strcmp(p, "SimulationRate") == 0) {
+            int v = std::atoi(val);
+            if (v == 60 || v == 120) { s.simRate = v; ++count; }
         } else if (std::strcmp(p, "AudioMode") == 0) {
             int v = std::atoi(val);
             if (v >= 0 && v <= 2) { s.audioMode = v; ++count; }
@@ -176,6 +181,19 @@ void LoadSettings(Settings& out, void (*logFn)(const char*, ...)) {
     }
     if (const char* v = getenv("HPL3VR_SMAA")) {
         out.smaa = (std::atoi(v) != 0);
+    }
+    if (const char* v = getenv("HPL3VR_DESKTOP_MIRROR")) {
+        out.desktopMirror = (std::atoi(v) != 0);
+    }
+    // Check Windows-compatible hpl3vr_simulation_rate.txt opt-in before HPL3VR_SIM_RATE env override.
+    if (FILE* sf = fopen("hpl3vr_simulation_rate.txt", "rb")) {
+        char b[32] = {};
+        size_t n = fread(b, 1, sizeof(b) - 1, sf);
+        fclose(sf);
+        if (n > 0 && std::atoi(b) == 120) out.simRate = 120;
+    }
+    if (const char* v = getenv("HPL3VR_SIM_RATE")) {
+        int m = std::atoi(v); if (m == 60 || m == 120) out.simRate = m;
     }
     if (const char* v = getenv("HPL3VR_AUDIO_MODE")) {
         int m = std::atoi(v); if (m >= 0 && m <= 2) out.audioMode = m;

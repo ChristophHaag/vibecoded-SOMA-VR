@@ -65,6 +65,8 @@ LD_PRELOAD=/path/to/SOMA-VR/linux/libhpl3vr.so \
 | `HPL3VR_HIDE_SHAKE` | `1` | Suppress translational head-bob and screen shake in VR (`0` to restore) |
 | `HPL3VR_HIDE_DISTORTION` | `0` | Suppress chromatic aberration, video distortion, and image trail post-effects (`1` to hide) |
 | `HPL3VR_SMAA` | `1` | Per-eye SMAA 1x HIGH anti-aliasing (`0` to disable; shares `source/smaa_shader_iu.inc`) |
+| `HPL3VR_DESKTOP_MIRROR` | `1` | Mirror left eye to the desktop window during stereo gameplay (`0` to disable) |
+| `HPL3VR_SIM_RATE` | `60` | Set to `120` (or write `120` in `hpl3vr_simulation_rate.txt`) for experimental 120 Hz simulation rate |
 | `HPL3VR_HAND_AIM` | `1` | Set to `0` to fall back to gaze aiming instead of right-hand laser aiming |
 | `HPL3VR_TERMINAL_PULLBACK` | `0.32` | VR camera pullback (metres) when focused on 3D terminals & keypads |
 | `HPL3VR_READ_PULLBACK` | `0.28` | VR camera pullback (metres) when inspecting readable objects |
