@@ -172,7 +172,8 @@ static bool  g_inMenuStartupPublish = false;
 static int   g_hideEffectMask = 0; // bit0=VideoDist, bit1=ChromAb, bit2=ImageTrail
 
 // GCC 4.8 libstdc++ COW std::basic_string<CharT> stack helper (24-byte header before data).
-// Positive refcount (1000) prevents SOMA from freeing our stack buffer if it copies & releases.
+// Negative refcount (-1 = leaked/unsharable) forces SOMA's _M_grab to deep-copy instead of
+// aliasing or freeing our stack buffer.
 template <typename CharT, size_t N>
 struct CowStringBuf {
     struct alignas(8) Rep {
@@ -195,7 +196,7 @@ struct CowStringBuf {
         rep.data[len] = (CharT)0;
         rep.len = len;
         rep.cap = len;
-        rep.refcount = 1000;
+        rep.refcount = -1;
         rep.pad = 0;
         ptr = rep.data;
     }
@@ -448,6 +449,9 @@ struct HplVec3 { float x, y, z; };
 using PFN_GetClosestEntity = bool (*)(const float* avStart, const float* avDir,
                                       float afMaxDist, int alInteractType,
                                       bool abCheckLOS, void* apOut);
+using PFN_MapHelperClosest = bool (*)(void* mapHelper, const float* avStart, const float* avDir,
+                                      float afMaxDist, int alInteractType, bool abCheckLOS,
+                                      float* outDist, void** outBody, void** outEntity);
 using PFN_PlayerChangeState = void (*)(void* player, int state);
 using PFN_GetLocalGuiPos    = bool (*)(void* self, HplVec3 avStart, HplVec3 avEnd, float* avOut);
 using PFN_ImGuiEnd          = void (*)(void* self);
@@ -459,7 +463,8 @@ using PFN_CharBodyAddYaw    = void (*)(void* charBody, float delta);
 using PFN_MapCreateEntity   = void (*)(void* map, const void* nameStr, const void* fileStr,
                                        const float* mtx, const float* scale);
 using PFN_SetCameraPosAdd   = void (*)(void* player, int type, const float* pos);
-using PFN_RunGlobalFunc     = bool (*)(const void* objStr, const void* clsStr, const void* fnStr);
+using PFN_RunGlobalFunc     = bool (*)(void* script, const void* objStr, const void* clsStr, const void* fnStr);
+using PFN_StaticRunGlobal   = bool (*)(const void* objStr, const void* clsStr, const void* fnStr);
 using PFN_PostEffectActive  = void (*)(void* self, bool active);
 using PFN_PostEffectRender  = void* (*)(void* self, void* inputTex, void* tempFbo);
 using PFN_CreateLogicTimer  = void* (*)(void* system, unsigned int rate);
@@ -479,6 +484,7 @@ static PFN_SetRelMouse       o_SetRelMouse       = nullptr;
 static PFN_CameraFloat       o_CamAddYaw         = nullptr;
 static PFN_CameraFloat       o_CamSetYaw         = nullptr;
 static PFN_GetClosestEntity  o_GetClosestEntity  = nullptr;
+static PFN_MapHelperClosest  p_MapHelperClosest  = nullptr;
 static PFN_PlayerChangeState o_PlayerChangeState = nullptr;
 static PFN_GetLocalGuiPos    o_GetLocalGuiPos    = nullptr;
 static PFN_ImGuiEnd          o_ImGuiEnd          = nullptr;
@@ -488,6 +494,7 @@ static PFN_EntitySetMatrix   o_EntitySetMatrix   = nullptr;
 static PFN_MapCreateEntity   o_MapCreateEntity   = nullptr;
 static PFN_SetCameraPosAdd   o_SetCameraPosAdd   = nullptr;
 static PFN_RunGlobalFunc     o_RunGlobalFunc     = nullptr;
+static PFN_StaticRunGlobal   p_StaticRunGlobal   = nullptr;
 static PFN_PostEffectActive  o_PostChromAb       = nullptr;
 static PFN_PostEffectActive  o_PostVideoDist     = nullptr;
 static PFN_PostEffectRender  o_PostImageTrail    = nullptr;
@@ -832,7 +839,7 @@ static void d_SetCameraPosAdd(void* player, int type, const float* pos) {
 extern "C" int S26AudioStatus(void);
 static int g_audioMode = 2; // 0=off, 1=HMD listener, 2=HMD listener + Steam Audio HRTF
 
-static bool d_RunGlobalFunc(const void* objStr, const void* clsStr, const void* fnStr) {
+static bool d_RunGlobalFunc(void* script, const void* objStr, const void* clsStr, const void* fnStr) {
     if (objStr) {
         // GCC 4.8 COW std::string stores char* _M_p directly at offset 0.
         const char* obj = *(const char* const*)objStr;
@@ -965,7 +972,7 @@ static bool d_RunGlobalFunc(const void* objStr, const void* clsStr, const void* 
             }
         }
     }
-    return o_RunGlobalFunc(objStr, clsStr, fnStr);
+    return o_RunGlobalFunc(script, objStr, clsStr, fnStr);
 }
 
 static bool d_GetClosestEntity(const float* avStart, const float* avDir,
@@ -989,25 +996,30 @@ static bool d_GetClosestEntity(const float* avStart, const float* avDir,
             float dy = avStart[1] - camBase[1];
             float dz = avStart[2] - camBase[2];
             if (dx * dx + dy * dy + dz * dz < 0.75f * 0.75f) {
-                bool hit = false;
+                // cGlobalScriptFuncs::GetClosestEntity calls apOut->Scriptable_Release() on exit,
+                // so o_GetClosestEntity MUST be invoked at most once per call. Use cLuxMapHelper's
+                // raw-pointer overload for the short proximity-touch probe first.
                 bool directTouch = false;
-                // 1) Prioritize direct physical hand proximity touch (<= 0.16m from palm)
-                if (palmValid) {
-                    float touchStart[3] = {
-                        palm[0] - dir[0] * 0.04f,
-                        palm[1] - dir[1] * 0.04f,
-                        palm[2] - dir[2] * 0.04f
-                    };
-                    if (o_GetClosestEntity(touchStart, dir, std::min(afMaxDist, 0.18f),
-                                           alInteractType, abCheckLOS, apOut)) {
-                        hit = true;
-                        directTouch = true;
+                float touchStart[3] = {};
+                if (palmValid && p_MapHelperClosest && p_gpBase && *p_gpBase) {
+                    void* mapHelper = *(void**)((uint8_t*)(*p_gpBase) + 0xa0);
+                    if (mapHelper) {
+                        touchStart[0] = palm[0] - dir[0] * 0.04f;
+                        touchStart[1] = palm[1] - dir[1] * 0.04f;
+                        touchStart[2] = palm[2] - dir[2] * 0.04f;
+                        float tDist = 0.0f;
+                        void* tBody = nullptr;
+                        void* tEnt  = nullptr;
+                        if (p_MapHelperClosest(mapHelper, touchStart, dir, std::min(afMaxDist, 0.18f),
+                                               alInteractType, abCheckLOS, &tDist, &tBody, &tEnt)) {
+                            directTouch = true;
+                        }
                     }
                 }
-                // 2) Fallback to right-hand 3D laser raycast
-                if (!hit) {
-                    hit = o_GetClosestEntity(origin, dir, afMaxDist, alInteractType, abCheckLOS, apOut);
-                }
+
+                const float* useStart = directTouch ? touchStart : origin;
+                const float  useMax   = directTouch ? std::min(afMaxDist, 0.18f) : afMaxDist;
+                bool hit = o_GetClosestEntity(useStart, dir, useMax, alInteractType, abCheckLOS, apOut);
 
                 float hitDist = std::min(afMaxDist, 1.5f);
                 if (hit) {
@@ -1017,6 +1029,7 @@ static bool d_GetClosestEntity(const float* avStart, const float* avDir,
                     const char* ename = ent ? *(const char* const*)((const uint8_t*)ent + 0xb0) : nullptr;
                     vrphys::NoteFocusedEntityName(ename);
                 } else {
+                    directTouch = false;
                     vrphys::NoteFocusedEntityName(nullptr);
                 }
                 {
@@ -1711,6 +1724,9 @@ static void InstallEngineHooks() {
     if (const char* ha = getenv("HPL3VR_HAND_AIM")) {
         g_handAimEnabled = (std::atoi(ha) != 0);
     }
+    p_MapHelperClosest = (PFN_MapHelperClosest)dlsym(
+        RTLD_DEFAULT,
+        "_ZN13cLuxMapHelper16GetClosestEntityERKN3hpl8cVector3IfEES4_fibPfPPNS0_12iPhysicsBodyEPP10iLuxEntity");
     install("_ZN18cGlobalScriptFuncs16GetClosestEntityERKN3hpl8cVector3IfEES4_fibP21cLuxClosestEntityData",
             (void*)d_GetClosestEntity, (void**)&o_GetClosestEntity);
     install("_ZN10cLuxPlayer11ChangeStateEi",
@@ -1729,7 +1745,8 @@ static void InstallEngineHooks() {
             (void*)d_MapCreateEntity, (void**)&o_MapCreateEntity);
     install("_ZN10cLuxPlayer15SetCameraPosAddEiRKN3hpl8cVector3IfEE",
             (void*)d_SetCameraPosAdd, (void**)&o_SetCameraPosAdd);
-    install("_ZN18cGlobalScriptFuncs13RunGlobalFuncERKSsS1_S1_",
+    p_StaticRunGlobal = (PFN_StaticRunGlobal)dlsym(RTLD_DEFAULT, "_ZN18cGlobalScriptFuncs13RunGlobalFuncERKSsS1_S1_");
+    install("_ZN3hpl7cScript13RunGlobalFuncERKSsS2_S2_",
             (void*)d_RunGlobalFunc, (void**)&o_RunGlobalFunc);
     install("_ZN3hpl31cPostEffect_ChromaticAberration11OnSetActiveEb",
             (void*)d_PostChromAb, (void**)&o_PostChromAb);
@@ -2355,18 +2372,89 @@ void SDL_GL_SwapWindow(SDL_Window* window) {
 
     if (g_xrOk) {
         // Retry activating MenuHandler's VR Settings UI once SOMA finishes loading its script modules.
-        if (!g_menuRuntimeActivated && g_menuOverlayEnabled && g_xr.Ready() && o_RunGlobalFunc &&
+        if (!g_menuRuntimeActivated && g_menuOverlayEnabled && g_xr.Ready() && p_StaticRunGlobal &&
             (n == 10 || (n % 60) == 0)) {
             CowStringBuf<char, 32> sObj("MenuHandler");
             CowStringBuf<char, 32> sCls("cScrMenuHandler");
             CowStringBuf<char, 32> sFn("HPL3VR_RuntimeActiveOn");
             g_inMenuStartupPublish = true;
-            bool ok = o_RunGlobalFunc(sObj.stdStrPtr(), sCls.stdStrPtr(), sFn.stdStrPtr());
+            bool ok = p_StaticRunGlobal(sObj.stdStrPtr(), sCls.stdStrPtr(), sFn.stdStrPtr());
             g_inMenuStartupPublish = false;
             if (ok) {
                 g_menuRuntimeActivated = true;
                 Log("MenuHandler::HPL3VR_RuntimeActiveOn() -> OK (in-game VR Settings active, frame=%llu)",
                     (unsigned long long)n);
+            }
+        }
+
+        // Optional unattended test helper:
+        //   HPL3VR_AUTO_START=newgame       -> calls cGlobalScriptFuncs::StartNewGame() on main menu
+        //   HPL3VR_AUTO_START=newgame_save  -> starts new game and triggers AutoSave() once in-game
+        //   HPL3VR_AUTO_START=continue      -> loads newest save from ~/.local/share/frictionalgames/Soma/Main/Default
+        static int s_autoStartStage = 0;
+        if (const char* autoStart = getenv("HPL3VR_AUTO_START")) {
+            if (autoStart[0] && g_xr.Ready()) {
+                if (s_autoStartStage == 0 && n >= 440 && !g_gameplayMode.load()) {
+                    if (std::strcmp(autoStart, "newgame") == 0 || std::strcmp(autoStart, "newgame_save") == 0) {
+                        using StartNewFn = void (*)();
+                        auto fn = (StartNewFn)dlsym(RTLD_DEFAULT, "_ZN18cGlobalScriptFuncs12StartNewGameEv");
+                        if (fn) {
+                            Log("Auto-start (%s): calling cGlobalScriptFuncs::StartNewGame() at frame %llu",
+                                autoStart, (unsigned long long)n);
+                            fn();
+                            s_autoStartStage = 1;
+                        }
+                    } else if (std::strcmp(autoStart, "continue") == 0 || std::strncmp(autoStart, "load:", 5) == 0) {
+                        const char* saveFile = nullptr;
+                        char foundPath[1024] = {};
+                        if (std::strncmp(autoStart, "load:", 5) == 0) {
+                            saveFile = autoStart + 5;
+                        } else if (const char* home = getenv("HOME")) {
+                            char cmd[1024];
+                            std::snprintf(cmd, sizeof(cmd),
+                                "ls -t \"%s/.local/share/frictionalgames/Soma/Main/Default\"/*.sav 2>/dev/null | head -n 1",
+                                home);
+                            if (FILE* pf = popen(cmd, "r")) {
+                                if (fgets(foundPath, sizeof(foundPath), pf)) {
+                                    size_t l = std::strlen(foundPath);
+                                    while (l > 0 && (foundPath[l-1] == '\n' || foundPath[l-1] == '\r')) foundPath[--l] = '\0';
+                                    if (l > 0) {
+                                        const char* slash = std::strrchr(foundPath, '/');
+                                        saveFile = slash ? (slash + 1) : foundPath;
+                                    }
+                                }
+                                pclose(pf);
+                            }
+                        }
+                        if (saveFile && p_gpBase && *p_gpBase) {
+                            void* sh = *(void**)((uint8_t*)(*p_gpBase) + 0x108);
+                            using LoadFn = void (*)(void*, const void*, const void*, const void*, bool, bool);
+                            auto lfn = (LoadFn)dlsym(RTLD_DEFAULT,
+                                "_ZN15cLuxSaveHandler23DelayedLoadGameFromFileERKSbIwSt11char_traitsIwESaIwEERKSsS7_bb");
+                            if (sh && lfn) {
+                                CowStringBuf<wchar_t, 1024> wf(saveFile);
+                                CowStringBuf<char, 8> empty("");
+                                Log("Auto-start (continue): loading save '%s' at frame %llu",
+                                    saveFile, (unsigned long long)n);
+                                lfn(sh, wf.stdStrPtr(), empty.stdStrPtr(), empty.stdStrPtr(), false, false);
+                                s_autoStartStage = 2;
+                            }
+                        } else {
+                            Log("Auto-start (continue): no .sav found");
+                            s_autoStartStage = 2;
+                        }
+                    }
+                } else if (s_autoStartStage == 1 && std::strcmp(autoStart, "newgame_save") == 0 &&
+                           g_gameplayMode.load() && g_stereoFrames.load() >= 60 && p_gpBase && *p_gpBase) {
+                    void* sh = *(void**)((uint8_t*)(*p_gpBase) + 0x108);
+                    using AutoSaveFn = void (*)(void*, bool, bool);
+                    auto sfn = (AutoSaveFn)dlsym(RTLD_DEFAULT, "_ZN15cLuxSaveHandler8AutoSaveEbb");
+                    if (sh && sfn) {
+                        Log("Auto-start (newgame_save): calling cLuxSaveHandler::AutoSave(true, false)");
+                        sfn(sh, true, false);
+                    }
+                    s_autoStartStage = 2;
+                }
             }
         }
         UpdateControllerInput();
