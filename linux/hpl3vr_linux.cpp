@@ -65,7 +65,9 @@ namespace off {
     constexpr ptrdiff_t kCamExtPitch        = 0x05c; // float mfExtendedPitch
     constexpr ptrdiff_t kCamExtYaw          = 0x060; // float mfExtendedYaw
     constexpr ptrdiff_t kCamExtRoll         = 0x064; // float mfExtendedRoll
+    constexpr ptrdiff_t kCamRotMode         = 0x068; // eCameraRotateMode (0=Euler, 1=Matrix)
     constexpr ptrdiff_t kCamViewMtx         = 0x070; // cMatrixf m_mtxView
+    constexpr ptrdiff_t kCamRotMtx          = 0x1f0; // cMatrixf m_mtxRotation (used when rotMode==1)
     constexpr ptrdiff_t kCamFrustum      = 0x3c0; // cFrustum mFrustum
     constexpr ptrdiff_t kCamViewDirty       = 0x6b9; // bool mbViewUpdated
     constexpr ptrdiff_t kCamProjDirty       = 0x6ba; // bool mbProjectionUpdated
@@ -145,9 +147,12 @@ static bool  g_xrOriginSet = false;
 static float g_xrOrigin[3] = {0, 0, 0};
 static float g_worldScale = 1.0f;
 static float g_curCamBasePos[3] = {0, 0, 0};
+static float g_oCamPos[3] = {0, 0, 0};
+static bool  g_oCamPosValid = false;
 static float g_curPlayerYaw = 0.0f;
 static float g_baseYaw = 0.0f;
 static bool  g_baseYawInit = false;
+static int   g_turnMode = 1; // Windows parity: 0=smooth, 1=snap 30deg (default), 2=snap 45deg, 3=off
 static float g_turnSpeed = 38.0f;
 static int   g_iRenderDepth = 0;
 
@@ -169,8 +174,9 @@ static int   g_pendingRelX = 0, g_pendingRelY = 0;
 
 struct ControllerPrev {
     bool w=false, a=false, s=false, d=false;
+    bool up=false, down=false, left=false, right=false;
     bool lmb=false, rmb=false;
-    bool shift=false, keyE=false, space=false, keyC=false, keyF=false, keyTab=false, esc=false;
+    bool shift=false, keyE=false, space=false, lctrl=false, keyF=false, keyTab=false, esc=false;
     bool recenter=false;
 };
 static ControllerPrev g_ctrlPrev;
@@ -402,6 +408,11 @@ using PFN_GetClosestEntity = bool (*)(const float* avStart, const float* avDir,
 using PFN_PlayerChangeState = void (*)(void* player, int state);
 using PFN_GetLocalGuiPos    = bool (*)(void* self, HplVec3 avStart, HplVec3 avEnd, float* avOut);
 using PFN_ImGuiEnd          = void (*)(void* self);
+using PFN_ImGuiSendVirtPos  = void (*)(void* self, const float* pos, const float* rel);
+using PFN_EntitySetScaleMul = void (*)(void* entity, const float* scale);
+using PFN_EntitySetMatrix   = void (*)(void* entity, const float* mtx);
+using PFN_PlayerGetCharBody = void* (*)(void* player);
+using PFN_CharBodyAddYaw    = void (*)(void* charBody, float delta);
 
 static PFN_RenderViewport    o_RenderViewport    = nullptr;
 static PFN_RenderScene       o_RenderScene       = nullptr;
@@ -414,6 +425,13 @@ static PFN_GetClosestEntity  o_GetClosestEntity  = nullptr;
 static PFN_PlayerChangeState o_PlayerChangeState = nullptr;
 static PFN_GetLocalGuiPos    o_GetLocalGuiPos    = nullptr;
 static PFN_ImGuiEnd          o_ImGuiEnd          = nullptr;
+static PFN_ImGuiSendVirtPos  o_ImGuiSendVirtPos  = nullptr;
+static PFN_EntitySetScaleMul o_EntitySetScaleMul = nullptr;
+static PFN_EntitySetMatrix   o_EntitySetMatrix   = nullptr;
+static PFN_PlayerGetCharBody p_PlayerGetCharBody = nullptr;
+static PFN_CharBodyAddYaw    p_CharBodyAddYaw    = nullptr;
+static void**                p_gpBase            = nullptr;
+static void*                 g_playerObj         = nullptr;
 
 // Tracked SOMA ePlayerState (0=Normal, 1=Grab, 2=Push, 3=Wheel, 4=Slide, 5=SwingDoor, 6=Lever, 7=Tear,
 //                            8=Terminal, 9=HandheldTerminal, 10=Read)
@@ -429,10 +447,11 @@ static bool  g_closeupDirCaptured = false;
 static float g_lastCamYaw = 0.0f, g_lastCamPitch = 0.0f;
 
 static void d_PlayerChangeState(void* player, int state) {
+    if (player) g_playerObj = player;
     int prev = g_playerState.exchange(state, std::memory_order_acq_rel);
     vrphys::SetGrabStateActive(state == 1);
     if (prev != state) {
-        if (state == 8 || state == 10) {
+        if (state == 8 || state == 10 || state == 18) {
             // Lock world-space pullback axis at entry so turning your head has zero swimming.
             const float yaw = g_lastCamYaw;
             const float pitch = (state == 10) ? g_lastCamPitch : 0.0f;
@@ -510,6 +529,80 @@ static void d_ImGuiEnd(void* self) {
         }
     }
     o_ImGuiEnd(self);
+}
+
+static void d_ImGuiSendVirtPos(void* self, const float* pos, const float* rel) {
+    o_ImGuiSendVirtPos(self, pos, rel);
+    // When our 3D hand-laser hook (d_GetLocalGuiPos) drives mvMousePos without
+    // raw SDL mouse motion, SOMA passes rel=(0,0) into cImGui::mvMouseRel (+0x4084).
+    // Terminal apps like the comm-center radar tuner gate updates on
+    // ImGui_GetMouseRel().Length() > 0.01f, so synthesize mvMouseRel from the
+    // virtual cursor delta whenever raw rel is zero.
+    if (self && g_xrOk && g_xr.Ready() && g_gameplayMode.load() && g_handAimEnabled) {
+        uint8_t* p = (uint8_t*)self;
+        float rx = *(const float*)(p + 0x4084);
+        float ry = *(const float*)(p + 0x4088);
+        if (std::fabs(rx) < 1e-4f && std::fabs(ry) < 1e-4f) {
+            float curX  = *(const float*)(p + 0x4074);
+            float curY  = *(const float*)(p + 0x4078);
+            float prevX = *(const float*)(p + 0x407c);
+            float prevY = *(const float*)(p + 0x4080);
+            float dx = curX - prevX;
+            float dy = curY - prevY;
+            if (std::isfinite(dx) && std::isfinite(dy) &&
+                std::fabs(dx) < 500.0f && std::fabs(dy) < 500.0f) {
+                *(float*)(p + 0x4084) = dx;
+                *(float*)(p + 0x4088) = dy;
+            }
+        }
+    }
+}
+
+static void d_EntitySetScaleMul(void* entity, const float* scale) {
+    // PlayerState_Interact_Read.hps shrinks readable props to gvReadableScale=(0.5,0.5,0.5)
+    // for flatscreen closeups. Keep 1:1 real-world scale in stereo VR.
+    if (g_xrOk && scale &&
+        std::fabs(scale[0] - 0.5f) < 0.001f &&
+        std::fabs(scale[1] - 0.5f) < 0.001f &&
+        std::fabs(scale[2] - 0.5f) < 0.001f) {
+        const float one[3] = { 1.0f, 1.0f, 1.0f };
+        o_EntitySetScaleMul(entity, one);
+        return;
+    }
+    o_EntitySetScaleMul(entity, scale);
+}
+
+static void d_EntitySetMatrix(void* entity, const float* mtx) {
+    // PlayerHandsHandler.hps scales non-fullscale scripted first-person arms ("PlayerHands_*")
+    // to 0.25x and offsets them by 0.25x from the camera for flatscreen wall avoidance.
+    // Restore 1:1 real-world human scale and camera-relative offset in stereo VR.
+    if (g_xrOk && entity && mtx) {
+        const char* name = *(const char* const*)((const uint8_t*)entity + 0xb0);
+        if (name && std::strncmp(name, "PlayerHands_", 12) == 0) {
+            float sx = std::sqrt(mtx[0]*mtx[0] + mtx[1]*mtx[1] + mtx[2]*mtx[2]);
+            if (sx > 0.20f && sx < 0.30f) {
+                float fixed[16];
+                std::memcpy(fixed, mtx, sizeof(fixed));
+                float inv = 1.0f / sx;
+                for (int r = 0; r < 3; ++r)
+                    for (int c = 0; c < 3; ++c)
+                        fixed[r * 4 + c] *= inv;
+                if (g_oCamPosValid) {
+                    float dx = fixed[3]  - g_oCamPos[0];
+                    float dy = fixed[7]  - g_oCamPos[1];
+                    float dz = fixed[11] - g_oCamPos[2];
+                    if (dx*dx + dy*dy + dz*dz < 0.25f * 0.25f) {
+                        fixed[3]  = g_oCamPos[0] + dx * inv;
+                        fixed[7]  = g_oCamPos[1] + dy * inv;
+                        fixed[11] = g_oCamPos[2] + dz * inv;
+                    }
+                }
+                o_EntitySetMatrix(entity, fixed);
+                return;
+            }
+        }
+    }
+    o_EntitySetMatrix(entity, mtx);
 }
 
 static bool d_GetClosestEntity(const float* avStart, const float* avDir,
@@ -697,6 +790,7 @@ static void d_SetProj(void* self, const float* proj) {
 }
 
 static void UpdateAudioHeadFrame(const float oPos[3], float baseYaw,
+                                 const float* baseRotMtxRM,
                                  const xrs::EyeView& v0, const xrs::EyeView& v1);
 
 static void d_RenderViewport(void* scene, void* viewport, float frameTime, uint32_t flags) {
@@ -750,13 +844,21 @@ static void d_RenderViewport(void* scene, void* viewport, float frameTime, uint3
     const float oPitch = *pPitch, oYaw = *pYaw, oRoll = *pRoll;
     const float oExtP = *pExtPitch, oExtY = *pExtYaw, oExtR = *pExtRoll;
     const float oFov = *pFov, oAsp = *pAsp;
+    const int   rotMode = *(int*)(C + off::kCamRotMode);
+    float*      pRotMtx = (float*)(C + off::kCamRotMtx);
+    float       oRotMtx[16];
+    if (rotMode == 1) std::memcpy(oRotMtx, pRotMtx, sizeof(oRotMtx));
+
+    g_oCamPos[0] = oPos[0];
+    g_oCamPos[1] = oPos[1];
+    g_oCamPos[2] = oPos[2];
+    g_oCamPosValid = true;
 
     if (camera != g_lastCameraLogged) {
         g_lastCameraLogged = camera;
         g_baseYaw = oYaw;
         g_baseYawInit = true;
         int projType = *(int*)(C + 0x3c);
-        int rotMode  = *(int*)(C + 0x68);
         Log("Camera %p: projType=%d rotMode=%d fov=%.4f(%.1fdeg) asp=%.4f pyr=(%.3f,%.3f,%.3f) ext=(%.3f,%.3f,%.3f)",
             camera, projType, rotMode, oFov, oFov * 57.2958f, oAsp, oPitch, oYaw, oRoll, oExtP, oExtY, oExtR);
     }
@@ -767,12 +869,12 @@ static void d_RenderViewport(void* scene, void* viewport, float frameTime, uint3
 
     const float baseYaw = g_baseYaw;
 
-    // Smooth VR closeup pullback for terminals/keypads (state 8) and readables (state 10)
-    // so screens and notes sit at a comfortable stereo distance instead of 15-30cm from the eyes.
+    // Smooth VR closeup pullback for terminals/keypads (state 8), ZoomAreas (state 18),
+    // and readables (state 10) so screens and notes sit at a comfortable stereo distance.
     const int curState = g_playerState.load(std::memory_order_relaxed);
     float wantPull = 0.0f;
-    if (curState == 8)       wantPull = g_terminalPullback;
-    else if (curState == 10) wantPull = g_readPullback;
+    if (curState == 8 || curState == 18) wantPull = g_terminalPullback;
+    else if (curState == 10)             wantPull = g_readPullback;
     const float pullDt = std::max(0.001f, std::min(0.05f, frameTime > 0.0f ? frameTime : 0.011f));
     const float pullStep = 1.6f * pullDt;
     if (g_closeupPull < wantPull)      g_closeupPull = std::min(wantPull, g_closeupPull + pullStep);
@@ -780,7 +882,7 @@ static void d_RenderViewport(void* scene, void* viewport, float frameTime, uint3
 
     float viewBasePos[3] = { oPos[0], oPos[1], oPos[2] };
     if (g_closeupPull > 0.0005f) {
-        if (curState == 8) {
+        if (curState == 8 || curState == 18) {
             // Pull straight back along the terminal's facing normal (baseYaw, excluding head tracking).
             viewBasePos[0] += std::sin(baseYaw) * g_closeupPull;
             viewBasePos[2] += std::cos(baseYaw) * g_closeupPull;
@@ -825,6 +927,7 @@ static void d_RenderViewport(void* scene, void* viewport, float frameTime, uint3
         float addPitch = 0.0f, addYaw = 0.0f, addRoll = 0.0f;
         float localDisp[3] = { 0.0f, 0.0f, 0.0f };
 
+        float qEye[4] = { 0.0f, 0.0f, 0.0f, 1.0f };
         if (g_xrOk && g_xr.Ready() && g_xr.View(eye).valid) {
             const xrs::EyeView& ev = g_xr.View(eye);
             const xrs::EyeView& v0 = g_xr.View(0);
@@ -844,6 +947,7 @@ static void d_RenderViewport(void* scene, void* viewport, float frameTime, uint3
             const float qy = ev.pose.orientation.y;
             const float qz = ev.pose.orientation.z;
             const float qw = ev.pose.orientation.w;
+            qEye[0] = qx; qEye[1] = qy; qEye[2] = qz; qEye[3] = qw;
             addYaw   = std::atan2(2.0f * (qw * qy + qx * qz), 1.0f - 2.0f * (qy * qy + qx * qx));
             float sp = 2.0f * (qw * qx - qy * qz);
             addPitch = std::asin(std::max(-1.0f, std::min(1.0f, sp)));
@@ -869,21 +973,55 @@ static void d_RenderViewport(void* scene, void* viewport, float frameTime, uint3
             localDisp[0] = (eye == 0) ? -0.032f : +0.032f;
         }
 
-        const float cy = std::cos(baseYaw), sy = std::sin(baseYaw);
-        const float wx =  cy * localDisp[0] + sy * localDisp[2];
-        const float wy =  localDisp[1];
-        const float wz = -sy * localDisp[0] + cy * localDisp[2];
+        if (rotMode == 1) {
+            // eCameraRotateMode_Matrix (used by WAU healing stations & scripted camera animations):
+            // HPL3 ignores mfPitch/mfYaw/mfRoll and builds m_mtxView = m_mtxRotation * T(-pos).
+            // Compose HMD inverse rotation in front of oRotMtx and transform eye offset by oRotMtx^T.
+            const float wx = oRotMtx[0]*localDisp[0] + oRotMtx[4]*localDisp[1] + oRotMtx[8]*localDisp[2];
+            const float wy = oRotMtx[1]*localDisp[0] + oRotMtx[5]*localDisp[1] + oRotMtx[9]*localDisp[2];
+            const float wz = oRotMtx[2]*localDisp[0] + oRotMtx[6]*localDisp[1] + oRotMtx[10]*localDisp[2];
+            pPos[0] = viewBasePos[0] + wx;
+            pPos[1] = viewBasePos[1] + wy;
+            pPos[2] = viewBasePos[2] + wz;
 
-        pPos[0] = viewBasePos[0] + wx;
-        pPos[1] = viewBasePos[1] + wy;
-        pPos[2] = viewBasePos[2] + wz;
-        // Keep VR horizon strictly level (don't add mouse pitch or head-bob roll/pitch).
-        *pPitch    = addPitch;
-        *pYaw      = baseYaw + addYaw;
-        *pRoll     = addRoll;
-        *pExtPitch = 0.0f;
-        *pExtYaw   = 0.0f;
-        *pExtRoll  = 0.0f;
+            const float qx = qEye[0], qy = qEye[1], qz = qEye[2], qw = qEye[3];
+            const float xx = qx*qx, yy = qy*qy, zz = qz*qz;
+            const float xy = qx*qy, xz = qx*qz, yz = qy*qz;
+            const float wqx = qw*qx, wqy = qw*qy, wqz = qw*qz;
+            // R_hmd^T (row-major inverse of OpenXR HMD orientation quaternion)
+            const float hi[9] = {
+                1.0f - 2.0f*(yy + zz), 2.0f*(xy + wqz),       2.0f*(xz - wqy),
+                2.0f*(xy - wqz),       1.0f - 2.0f*(xx + zz), 2.0f*(yz + wqx),
+                2.0f*(xz + wqy),       2.0f*(yz - wqx),       1.0f - 2.0f*(xx + yy)
+            };
+            float mEye[16] = {
+                0,0,0,0,  0,0,0,0,  0,0,0,0,  0,0,0,1
+            };
+            for (int r = 0; r < 3; ++r) {
+                for (int c = 0; c < 3; ++c) {
+                    mEye[r*4 + c] = hi[r*3 + 0]*oRotMtx[0*4 + c]
+                                  + hi[r*3 + 1]*oRotMtx[1*4 + c]
+                                  + hi[r*3 + 2]*oRotMtx[2*4 + c];
+                }
+            }
+            std::memcpy(pRotMtx, mEye, sizeof(mEye));
+        } else {
+            const float cy = std::cos(baseYaw), sy = std::sin(baseYaw);
+            const float wx =  cy * localDisp[0] + sy * localDisp[2];
+            const float wy =  localDisp[1];
+            const float wz = -sy * localDisp[0] + cy * localDisp[2];
+
+            pPos[0] = viewBasePos[0] + wx;
+            pPos[1] = viewBasePos[1] + wy;
+            pPos[2] = viewBasePos[2] + wz;
+            // Keep VR horizon strictly level (don't add mouse pitch or head-bob roll/pitch).
+            *pPitch    = addPitch;
+            *pYaw      = baseYaw + addYaw;
+            *pRoll     = addRoll;
+            *pExtPitch = 0.0f;
+            *pExtYaw   = 0.0f;
+            *pExtRoll  = 0.0f;
+        }
 
         *(uint8_t*)(C + off::kCamViewDirty)       = 1;
         *(uint8_t*)(C + off::kCamProjDirty)       = 1;
@@ -898,7 +1036,8 @@ static void d_RenderViewport(void* scene, void* viewport, float frameTime, uint3
 
     // Update live 6DOF HMD audio frame, right-hand aim pose, and 6DOF Newton physics grab.
     if (g_xrOk && g_xr.Ready()) {
-        UpdateAudioHeadFrame(viewBasePos, baseYaw, g_xr.View(0), g_xr.View(1));
+        UpdateAudioHeadFrame(viewBasePos, baseYaw, rotMode == 1 ? oRotMtx : nullptr,
+                             g_xr.View(0), g_xr.View(1));
         if (g_xrOriginSet) {
             const xrs::InputState& in = g_xr.Input();
             const bool haveAim = in.aimValid[1] || in.handValid[1];
@@ -928,7 +1067,10 @@ static void d_RenderViewport(void* scene, void* viewport, float frameTime, uint3
     // pitch/yaw on cCamera so SOMA's interact raycast and WASD locomotion follow
     // where the player is actually looking in VR!
     pPos[0] = oPos[0]; pPos[1] = oPos[1]; pPos[2] = oPos[2];
-    if (haveHeadPose) {
+    if (rotMode == 1) {
+        std::memcpy(pRotMtx, oRotMtx, sizeof(oRotMtx));
+    }
+    if (haveHeadPose && rotMode != 1) {
         *pPitch = lastHeadPitch;
         *pYaw   = baseYaw + lastHeadYaw;
         *pRoll  = 0.0f;
@@ -979,19 +1121,14 @@ static int g_audioMode = 2; // 0=off, 1=HMD listener, 2=HMD listener + Steam Aud
 static int g_audioLogs = 0;
 
 static void UpdateAudioHeadFrame(const float oPos[3], float baseYaw,
+                                 const float* baseRotMtxRM,
                                  const xrs::EyeView& v0, const xrs::EyeView& v1) {
     if (!v0.valid || !v1.valid || !g_xrOriginSet) return;
     float mx = (0.5f * (v0.pose.position.x + v1.pose.position.x) - g_xrOrigin[0]) * g_worldScale;
     float my = (0.5f * (v0.pose.position.y + v1.pose.position.y) - g_xrOrigin[1]) * g_worldScale;
     float mz = (0.5f * (v0.pose.position.z + v1.pose.position.z) - g_xrOrigin[2]) * g_worldScale;
 
-    const float cy = std::cos(baseYaw), sy = std::sin(baseYaw);
-    float head[12];
-    head[0] = oPos[0] + cy * mx + sy * mz;
-    head[1] = oPos[1] + my;
-    head[2] = oPos[2] - sy * mx + cy * mz;
-
-    // Quaternion -> row-major 3x3 rotation matrix Rq, then R = Ry(baseYaw) * Rq.
+    // Quaternion -> row-major 3x3 rotation matrix Rq.
     const float qx = v0.pose.orientation.x, qy = v0.pose.orientation.y;
     const float qz = v0.pose.orientation.z, qw = v0.pose.orientation.w;
     const float xx = qx * qx, yy = qy * qy, zz = qz * qz;
@@ -1001,10 +1138,32 @@ static void UpdateAudioHeadFrame(const float oPos[3], float baseYaw,
     const float r10 = 2.0f * (xy + wz),        r11 = 1.0f - 2.0f * (xx + zz), r12 = 2.0f * (yz - wx);
     const float r20 = 2.0f * (xz - wy),        r21 = 2.0f * (yz + wx),        r22 = 1.0f - 2.0f * (xx + yy);
 
-    // Ry(baseYaw) = [ cy 0 sy ; 0 1 0 ; -sy 0 cy ]
-    head[3]  =  cy * r00 + sy * r20; head[4]  =  cy * r01 + sy * r21; head[5]  =  cy * r02 + sy * r22;
-    head[6]  =  r10;                 head[7]  =  r11;                 head[8]  =  r12;
-    head[9]  = -sy * r00 + cy * r20; head[10] = -sy * r01 + cy * r21; head[11] = -sy * r02 + cy * r22;
+    float head[12];
+    if (baseRotMtxRM) {
+        const float* B = baseRotMtxRM;
+        // B^T maps scripted-camera-local -> world
+        head[0] = oPos[0] + B[0]*mx + B[4]*my + B[8]*mz;
+        head[1] = oPos[1] + B[1]*mx + B[5]*my + B[9]*mz;
+        head[2] = oPos[2] + B[2]*mx + B[6]*my + B[10]*mz;
+        const float rq[9] = { r00, r01, r02, r10, r11, r12, r20, r21, r22 };
+        for (int r = 0; r < 3; ++r) {
+            for (int c = 0; c < 3; ++c) {
+                head[3 + r*3 + c] = B[0*4 + r]*rq[0*3 + c]
+                                  + B[1*4 + r]*rq[1*3 + c]
+                                  + B[2*4 + r]*rq[2*3 + c];
+            }
+        }
+    } else {
+        const float cy = std::cos(baseYaw), sy = std::sin(baseYaw);
+        head[0] = oPos[0] + cy * mx + sy * mz;
+        head[1] = oPos[1] + my;
+        head[2] = oPos[2] - sy * mx + cy * mz;
+
+        // Ry(baseYaw) = [ cy 0 sy ; 0 1 0 ; -sy 0 cy ]
+        head[3]  =  cy * r00 + sy * r20; head[4]  =  cy * r01 + sy * r21; head[5]  =  cy * r02 + sy * r22;
+        head[6]  =  r10;                 head[7]  =  r11;                 head[8]  =  r12;
+        head[9]  = -sy * r00 + cy * r20; head[10] = -sy * r01 + cy * r21; head[11] = -sy * r02 + cy * r22;
+    }
 
     {
         std::lock_guard<std::mutex> lk(g_audioHeadMutex);
@@ -1112,6 +1271,16 @@ static void InstallEngineHooks() {
             (void*)d_GetLocalGuiPos, (void**)&o_GetLocalGuiPos);
     install("_ZN3hpl6cImGui3EndEv",
             (void*)d_ImGuiEnd, (void**)&o_ImGuiEnd);
+    install("_ZN3hpl6cImGui24SendMouseVirtualPositionERKNS_8cVector2IfEES4_",
+            (void*)d_ImGuiSendVirtPos, (void**)&o_ImGuiSendVirtPos);
+    install("_ZN10iLuxEntity15SetMeshScaleMulERKN3hpl8cVector3IfEE",
+            (void*)d_EntitySetScaleMul, (void**)&o_EntitySetScaleMul);
+    install("_ZN10iLuxEntity9SetMatrixERKN3hpl7cMatrixIfEE",
+            (void*)d_EntitySetMatrix, (void**)&o_EntitySetMatrix);
+
+    p_gpBase            = (void**)dlsym(RTLD_DEFAULT, "gpBase");
+    p_PlayerGetCharBody = (PFN_PlayerGetCharBody)dlsym(RTLD_DEFAULT, "_ZN10cLuxPlayer16GetCharacterBodyEv");
+    p_CharBodyAddYaw    = (PFN_CharBodyAddYaw)dlsym(RTLD_DEFAULT, "_ZN3hpl14iCharacterBody6AddYawEf");
     vrphys::InstallHooks(Log);
 
     if (const char* am = getenv("HPL3VR_AUDIO_MODE")) {
@@ -1227,11 +1396,15 @@ static void UpdateControllerInput() {
 
     const bool gameplay = g_gameplayMode.load();
     if (!gameplay) {
-        // Release movement keys if we just entered menu.
+        // Release movement & terminal arrow keys if we just entered menu.
         syncKey(g_ctrlPrev.w, false, SDL_SCANCODE_W, SDLK_w);
         syncKey(g_ctrlPrev.s, false, SDL_SCANCODE_S, SDLK_s);
         syncKey(g_ctrlPrev.a, false, SDL_SCANCODE_A, SDLK_a);
         syncKey(g_ctrlPrev.d, false, SDL_SCANCODE_D, SDLK_d);
+        syncKey(g_ctrlPrev.up,    false, SDL_SCANCODE_UP,    SDLK_UP);
+        syncKey(g_ctrlPrev.down,  false, SDL_SCANCODE_DOWN,  SDLK_DOWN);
+        syncKey(g_ctrlPrev.left,  false, SDL_SCANCODE_LEFT,  SDLK_LEFT);
+        syncKey(g_ctrlPrev.right, false, SDL_SCANCODE_RIGHT, SDLK_RIGHT);
 
         // Move menu cursor with either thumbstick.
         if (!g_menuCursorInit && g_fullW > 0 && g_fullH > 0) {
@@ -1264,20 +1437,27 @@ static void UpdateControllerInput() {
         const int pState = g_playerState.load(std::memory_order_relaxed);
         const bool inTerminal = (pState == 8 || pState == 9);
         const bool inRead     = (pState == 10);
+        const bool inZoom     = (pState == 18);
         const bool constrainedDrag = (pState >= 2 && pState <= 7);
 
-        // Gameplay locomotion (left thumbstick -> WASD; disabled while using a terminal so left stick can aim cursor)
+        // Gameplay locomotion (left thumbstick -> WASD; in terminals drive Arrow keys for ImGui tuning/navigation)
         syncKey(g_ctrlPrev.w, !inTerminal && in.moveY >  0.30f, SDL_SCANCODE_W, SDLK_w);
         syncKey(g_ctrlPrev.s, !inTerminal && in.moveY < -0.30f, SDL_SCANCODE_S, SDLK_s);
         syncKey(g_ctrlPrev.a, !inTerminal && in.moveX < -0.30f, SDL_SCANCODE_A, SDLK_a);
         syncKey(g_ctrlPrev.d, !inTerminal && in.moveX >  0.30f, SDL_SCANCODE_D, SDLK_d);
+        syncKey(g_ctrlPrev.up,    inTerminal && in.moveY >  0.35f, SDL_SCANCODE_UP,    SDLK_UP);
+        syncKey(g_ctrlPrev.down,  inTerminal && in.moveY < -0.35f, SDL_SCANCODE_DOWN,  SDLK_DOWN);
+        syncKey(g_ctrlPrev.left,  inTerminal && in.moveX < -0.35f, SDL_SCANCODE_LEFT,  SDLK_LEFT);
+        syncKey(g_ctrlPrev.right, inTerminal && in.moveX >  0.35f, SDL_SCANCODE_RIGHT, SDLK_RIGHT);
 
-        // Smooth yaw turning / constrained prop drag / 3D terminal 2D cursor / readable rotation
+        // Turning (snap 30/45 deg or smooth), constrained prop drag, terminal cursor fallback, readable rotation
         int rx = 0, ry = 0;
 
-        static bool  s_prevDragValid = false;
-        static float s_prevDragPos[3] = {};
-        static float s_handDragAccumX = 0.0f, s_handDragAccumY = 0.0f;
+        static bool   s_prevDragValid = false;
+        static float  s_prevDragPos[3] = {};
+        static float  s_handDragAccumX = 0.0f, s_handDragAccumY = 0.0f;
+        static int    s_snapLatchedDir = 0;
+        static double s_snapLastTime   = 0.0;
 
         // Only use mouse-delta cursor fallback in terminals if 3D hand-laser aiming is disabled/untracked.
         const bool termStickFallback = inTerminal && (!g_handAimEnabled || !in.handValid[1]);
@@ -1333,7 +1513,35 @@ static void UpdateControllerInput() {
         const float xSpeed = termStickFallback ? 18.0f : g_turnSpeed;
         const float ySpeed = termStickFallback ? 18.0f : g_turnSpeed;
 
-        if (!inTerminal || termStickFallback) {
+        // Free-walk yaw turning (mode 0=smooth, 1=snap 30deg, 2=snap 45deg, 3=off)
+        const bool freeTurnState = !inTerminal && !inRead && !inZoom && !constrainedDrag;
+        if (freeTurnState && (g_turnMode == 1 || g_turnMode == 2)) {
+            int dir = 0;
+            if (stickX > 0.65f)       dir = -1; // right stick right -> negative yaw in HPL3
+            else if (stickX < -0.65f) dir =  1; // right stick left  -> positive yaw in HPL3
+            if (std::fabs(stickX) < 0.30f) {
+                s_snapLatchedDir = 0;
+            } else if (dir != 0) {
+                double now = NowSec();
+                if (dir != s_snapLatchedDir || (now - s_snapLastTime) >= 0.38) {
+                    s_snapLatchedDir = dir;
+                    s_snapLastTime   = now;
+                    const float deg = (g_turnMode == 1) ? 30.0f : 45.0f;
+                    const float rad = (float)dir * deg * (3.1415926535f / 180.0f);
+                    void* player = g_playerObj;
+                    if (!player && p_gpBase && *p_gpBase) {
+                        player = *(void**)((uint8_t*)(*p_gpBase) + 0x120);
+                    }
+                    void* cb = (player && p_PlayerGetCharBody) ? p_PlayerGetCharBody(player) : nullptr;
+                    if (cb && p_CharBodyAddYaw) {
+                        p_CharBodyAddYaw(cb, rad);
+                        g_baseYaw += rad;
+                        if (g_cameraObj && o_CamAddYaw) o_CamAddYaw(g_cameraObj, rad);
+                    }
+                }
+            }
+            g_turnAccumX = 0.0f;
+        } else if ((!inTerminal || termStickFallback) && !(freeTurnState && g_turnMode == 3)) {
             if (std::fabs(stickX) > 0.16f) {
                 g_turnAccumX += stickX * xSpeed;
                 int tx = (int)g_turnAccumX;
@@ -1363,12 +1571,14 @@ static void UpdateControllerInput() {
         }
 
         // Triggers, grips, and buttons
+        // SOMA's default keyboard Crouch key is LeftControl (InputHandler.hps).
+        const bool modalBack = inTerminal || inRead || inZoom;
         syncBtn(g_ctrlPrev.lmb, (in.triggerR > 0.50f) || (inTerminal && in.btnA), SDL_BUTTON_LEFT);
-        syncBtn(g_ctrlPrev.rmb, (in.triggerL > 0.50f) || ((inTerminal || inRead) && in.btnB), SDL_BUTTON_RIGHT);
+        syncBtn(g_ctrlPrev.rmb, (in.triggerL > 0.50f) || (modalBack && in.btnB), SDL_BUTTON_RIGHT);
         syncKey(g_ctrlPrev.shift, (in.gripL > 0.50f) || in.stickL, SDL_SCANCODE_LSHIFT, SDLK_LSHIFT);
         syncKey(g_ctrlPrev.keyE,  in.gripR > 0.50f, SDL_SCANCODE_E, SDLK_e);
         syncKey(g_ctrlPrev.space, !inTerminal && in.btnA, SDL_SCANCODE_SPACE, SDLK_SPACE);
-        syncKey(g_ctrlPrev.keyC,  !(inTerminal || inRead) && (in.btnB || in.stickR), SDL_SCANCODE_C, SDLK_c);
+        syncKey(g_ctrlPrev.lctrl, !modalBack && (in.btnB || in.stickR), SDL_SCANCODE_LCTRL, SDLK_LCTRL);
         syncKey(g_ctrlPrev.keyF,  in.btnX, SDL_SCANCODE_F, SDLK_f);
         syncKey(g_ctrlPrev.keyTab, in.btnY, SDL_SCANCODE_TAB, SDLK_TAB);
         syncKey(g_ctrlPrev.esc,   in.menu, SDL_SCANCODE_ESCAPE, SDLK_ESCAPE);
@@ -1393,6 +1603,10 @@ static void OnLoad() {
     if (ts && ts[0]) {
         float v = std::strtof(ts, nullptr);
         if (v > 1.0f && v < 300.0f) g_turnSpeed = v;
+    }
+    if (const char* tm = getenv("HPL3VR_TURN_MODE")) {
+        int v = std::atoi(tm);
+        if (v >= 0 && v <= 3) g_turnMode = v;
     }
     if (const char* tp = getenv("HPL3VR_TERMINAL_PULLBACK")) {
         float v = std::strtof(tp, nullptr);

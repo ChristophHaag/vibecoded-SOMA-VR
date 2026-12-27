@@ -54,7 +54,8 @@ LD_PRELOAD=/path/to/SOMA-VR/linux/libhpl3vr.so \
 | `XR_RUNTIME_JSON` | `/home/chris/.local/share/Steam/steamapps/common/SteamVR/steamxr_linux64.json` | Active OpenXR runtime manifest |
 | `HPL3VR_ASSETS_DIR` | `<repo>/runtime` | Directory containing `hand_*.skin`, `hands_human_skin.dds`, `defaults/hpl3vr_hand_calibration.ini` |
 | `HPL3VR_LOG` | `/tmp/hpl3vr_linux.log` | Mod diagnostic log path |
-| `HPL3VR_TURN_SPEED` | `38.0` | Right-thumbstick smooth turn sensitivity |
+| `HPL3VR_TURN_MODE` | `1` | `0` = smooth turn, `1` = snap 30° (default), `2` = snap 45°, `3` = off (matches Windows `TurnMode`) |
+| `HPL3VR_TURN_SPEED` | `38.0` | Right-thumbstick smooth turn sensitivity (when `HPL3VR_TURN_MODE=0`) |
 | `HPL3VR_HAND_AIM` | `1` | Set to `0` to fall back to gaze aiming instead of right-hand laser aiming |
 | `HPL3VR_TERMINAL_PULLBACK` | `0.32` | VR camera pullback (metres) when focused on 3D terminals & keypads |
 | `HPL3VR_READ_PULLBACK` | `0.28` | VR camera pullback (metres) when inspecting readable objects |
@@ -75,13 +76,13 @@ Suggested bindings cover `/interaction_profiles/oculus/touch_controller` (also m
   - L3 + R3 (click both thumbsticks): recenter menu quad & standing origin
 - **In-game**:
   - Left Thumbstick: move (WASD, HMD gaze-oriented)
-  - Right Thumbstick X: smooth turn
-  - Right Trigger: interact / grab (LMB); hold + Right Stick X/Y drags doors, drawers, and valves
-  - Left Trigger: throw / cancel (RMB)
+  - Right Thumbstick X: snap turn 30° by default (`HPL3VR_TURN_MODE=0/1/2/3`)
+  - Right Trigger: interact / grab (LMB); physical 3D hand drag for drawers/doors/levers/wheels; 3D laser click on terminals & keypads
+  - Left Trigger: throw / cancel / exit terminal or readable (RMB)
   - Left Grip or L3: sprint (Left Shift)
   - Right Grip: E
-  - A: jump (Space)
-  - B or R3: crouch (C)
+  - A: jump (Space) / click in terminals
+  - B or R3: crouch (Left Control) / exit terminal or readable (`B`)
   - X: flashlight (F)
   - Y: inventory / journal (Tab)
   - Menu: pause (Escape)
