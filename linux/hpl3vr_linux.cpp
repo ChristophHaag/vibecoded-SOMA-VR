@@ -417,6 +417,8 @@ using PFN_PlayerGetCharBody = void* (*)(void* player);
 using PFN_CharBodyAddYaw    = void (*)(void* charBody, float delta);
 using PFN_MapCreateEntity   = void (*)(void* map, const void* nameStr, const void* fileStr,
                                        const float* mtx, const float* scale);
+using PFN_SetCameraPosAdd   = void (*)(void* player, int type, const float* pos);
+using PFN_RunGlobalFunc     = bool (*)(const void* objStr, const void* clsStr, const void* fnStr);
 using PFN_MeshIsVisible     = bool (*)(void* meshEntity);
 using PFN_GetLightLevel     = float (*)(const float* pos, void* skipLight, float radiusAdd);
 
@@ -435,6 +437,8 @@ static PFN_ImGuiSendVirtPos  o_ImGuiSendVirtPos  = nullptr;
 static PFN_EntitySetScaleMul o_EntitySetScaleMul = nullptr;
 static PFN_EntitySetMatrix   o_EntitySetMatrix   = nullptr;
 static PFN_MapCreateEntity   o_MapCreateEntity   = nullptr;
+static PFN_SetCameraPosAdd   o_SetCameraPosAdd   = nullptr;
+static PFN_RunGlobalFunc     o_RunGlobalFunc     = nullptr;
 static PFN_PlayerGetCharBody p_PlayerGetCharBody = nullptr;
 static PFN_CharBodyAddYaw    p_CharBodyAddYaw    = nullptr;
 static PFN_MeshIsVisible     p_MeshIsVisible     = nullptr;
@@ -442,9 +446,11 @@ static PFN_GetLightLevel     p_GetLightLevel     = nullptr;
 static void**                p_gpBase            = nullptr;
 static void*                 g_playerObj         = nullptr;
 static std::atomic<double>   g_scriptedHandsSeenTime{0.0};
+static std::atomic<bool>     g_scriptHideHands{false};
 static float                 g_handLightSmooth[2] = {0.85f, 0.85f};
 static bool                  g_prevAimHover = false;
 static bool                  g_prevPhysHold = false;
+static bool                  g_prevTermTouch = false;
 
 // Tracked SOMA ePlayerState (0=Normal, 1=Grab, 2=Push, 3=Wheel, 4=Slide, 5=SwingDoor, 6=Lever, 7=Tear,
 //                            8=Terminal, 9=HandheldTerminal, 10=Read)
@@ -499,27 +505,48 @@ static int g_termRayLogs = 0;
 
 static bool d_GetLocalGuiPos(void* self, HplVec3 avStart, HplVec3 avEnd, float* avOut) {
     if (g_handAimEnabled && g_xrOk && g_xr.Ready() && g_gameplayMode.load()) {
-        bool valid = false;
-        float origin[3], dir[3];
+        bool valid = false, palmValid = false;
+        float origin[3], dir[3], palm[3];
         {
             std::lock_guard<std::mutex> lk(g_aimMutex);
-            valid = g_handAimValid;
+            valid     = g_handAimValid;
+            palmValid = g_handPalmValid;
             std::memcpy(origin, g_handAimOrigin, sizeof(origin));
-            std::memcpy(dir, g_handAimDir, sizeof(dir));
+            std::memcpy(dir,    g_handAimDir,    sizeof(dir));
+            std::memcpy(palm,   g_handPalmPos,   sizeof(palm));
         }
         if (valid) {
-            HplVec3 s{ origin[0], origin[1], origin[2] };
-            HplVec3 e{ origin[0] + dir[0] * 4.0f, origin[1] + dir[1] * 4.0f, origin[2] + dir[2] * 4.0f };
-            bool hit = o_GetLocalGuiPos(self, s, e, avOut);
+            bool hit = false;
+            bool touch = false;
+            // 1) Direct fingertip/hand touch probe (<= 0.15m from palm)
+            if (palmValid) {
+                HplVec3 ts{ palm[0] - dir[0]*0.03f, palm[1] - dir[1]*0.03f, palm[2] - dir[2]*0.03f };
+                HplVec3 te{ palm[0] + dir[0]*0.12f, palm[1] + dir[1]*0.12f, palm[2] + dir[2]*0.12f };
+                if (o_GetLocalGuiPos(self, ts, te, avOut)) {
+                    hit = true;
+                    touch = true;
+                }
+            }
+            // 2) Fallback to right-hand 3D laser ray
+            if (!hit) {
+                HplVec3 s{ origin[0], origin[1], origin[2] };
+                HplVec3 e{ origin[0] + dir[0] * 4.0f, origin[1] + dir[1] * 4.0f, origin[2] + dir[2] * 4.0f };
+                hit = o_GetLocalGuiPos(self, s, e, avOut);
+            }
+            if (touch && !g_prevTermTouch) {
+                g_xr.PulseHaptic(1, 0.14f, 0.015f);
+            }
+            g_prevTermTouch = touch;
             {
                 std::lock_guard<std::mutex> lk(g_aimMutex);
-                g_aimHasTarget = hit;
-                // Depth buffer clips the beam cleanly at the exact 3D terminal screen surface.
-                g_aimHitDist   = 2.0f;
+                g_aimHasTarget   = hit;
+                g_aimDirectTouch = touch;
+                g_aimHitDist     = 2.0f;
             }
             if (hit && g_termRayLogs < 6 && avOut) {
                 ++g_termRayLogs;
-                Log("3D terminal hand laser hit -> local=(%.1f, %.1f)", avOut[0], avOut[1]);
+                Log("3D terminal hand %s hit -> local=(%.1f, %.1f)",
+                    touch ? "touch" : "laser", avOut[0], avOut[1]);
             }
             return hit;
         }
@@ -649,6 +676,84 @@ static void d_EntitySetMatrix(void* entity, const float* mtx) {
     o_EntitySetMatrix(entity, mtx);
 }
 
+static void d_SetCameraPosAdd(void* player, int type, const float* pos) {
+    // Suppress translational head-bob (eCameraAddType_Bob == 1) and screen shake
+    // (eCameraAddType_Shake == 2) in VR for comfort parity with Windows.
+    if (g_xrOk && g_cfg.hideShake && (type == 1 || type == 2)) {
+        const float zero[3] = { 0.0f, 0.0f, 0.0f };
+        o_SetCameraPosAdd(player, type, zero);
+        return;
+    }
+    o_SetCameraPosAdd(player, type, pos);
+}
+
+extern "C" int S26AudioStatus(void);
+static int g_audioMode = 2; // 0=off, 1=HMD listener, 2=HMD listener + Steam Audio HRTF
+
+static bool d_RunGlobalFunc(const void* objStr, const void* clsStr, const void* fnStr) {
+    if (objStr) {
+        // GCC 4.8 COW std::string stores char* _M_p directly at offset 0.
+        const char* obj = *(const char* const*)objStr;
+        if (obj && obj[0] == 'V' && obj[1] == 'R') {
+            const char* cls = clsStr ? *(const char* const*)clsStr : "";
+            const char* fn  = fnStr  ? *(const char* const*)fnStr  : "";
+            if (!cls) cls = "";
+            if (!fn)  fn  = "";
+
+            if (std::strcmp(obj, "VRAUDIO") == 0) {
+                if (std::strcmp(fn, "ACTIVE") == 0) return S26AudioStatus() > 0;
+                if (fn[0] >= '0' && fn[0] <= '2' && fn[1] == '\0') {
+                    g_audioMode = fn[0] - '0';
+                    return true;
+                }
+                return false;
+            }
+            if (std::strcmp(obj, "VRCOMFORT") == 0) {
+                if (std::strcmp(cls, "T") == 0 && fn[0] >= '0' && fn[0] <= '3') {
+                    g_turnMode = fn[0] - '0'; return true;
+                }
+                if (std::strcmp(cls, "V") == 0 && fn[0] >= '0' && fn[0] <= '3') {
+                    g_cfg.vignetteMode = fn[0] - '0'; return true;
+                }
+                if (std::strcmp(cls, "M") == 0 && fn[0] >= '0' && fn[0] <= '1') {
+                    g_cfg.moveMode = fn[0] - '0'; return true;
+                }
+                if (std::strcmp(cls, "C") == 0) {
+                    if (fn[0] >= '0' && fn[0] <= '2') g_cfg.physicalCrouch = (fn[0] != '0');
+                    return true;
+                }
+                if (std::strcmp(cls, "W") == 0 && fn[0]) {
+                    float s = std::strtof(fn, nullptr);
+                    if (s >= 0.5f && s <= 2.0f) g_worldScale = s;
+                    return true;
+                }
+                return false;
+            }
+            if (std::strcmp(obj, "VRHAND") == 0 && fn[0]) {
+                if      (fn[0] == 'H') vrhands::SetHandFamily(vrhands::HandFamily::Human);
+                else if (fn[0] == 'D') vrhands::SetHandFamily(vrhands::HandFamily::Diving);
+                else if (fn[0] == 'S') vrhands::SetHandFamily(vrhands::HandFamily::DeepSea);
+                else if (fn[0] == 'M') vrhands::SetHandFamily(vrhands::HandFamily::DeepSeaMutilated);
+                return true;
+            }
+            if (std::strcmp(obj, "VRSCENE") == 0 && fn[0]) {
+                g_scriptHideHands.store(fn[0] == 'H', std::memory_order_release);
+                return true;
+            }
+            if (std::strcmp(obj, "VRUI") == 0 && fn[0]) {
+                if (fn[0] == 'M' || fn[0] == 'L') g_gameplayMode.store(false);
+                else if (fn[0] == 'G')            g_gameplayMode.store(true);
+                return true;
+            }
+            if (std::strcmp(obj, "VRINPUT") == 0) {
+                if (std::strcmp(fn, "NATIVE") == 0 || std::strcmp(fn, "GAMEPAD_AIM") == 0) return false;
+                return g_xrOk && g_xr.Ready();
+            }
+        }
+    }
+    return o_RunGlobalFunc(objStr, clsStr, fnStr);
+}
+
 static bool d_GetClosestEntity(const float* avStart, const float* avDir,
                                float afMaxDist, int alInteractType,
                                bool abCheckLOS, void* apOut) {
@@ -740,7 +845,9 @@ static void d_RenderScene(void* self, float frameTime, void* frustum, void* worl
     // Draw tracked skinned VR hands + 3D aim laser into the 3D scene FBO
     // (while scene depth buffer is active, before post-processing runs).
     // Auto-hide VR hands while SOMA's scripted first-person arms are visibly animating.
-    const bool scriptedArmsActive = (NowSec() - g_scriptedHandsSeenTime.load(std::memory_order_acquire)) < 0.08;
+    const bool scriptedArmsActive =
+        g_scriptHideHands.load(std::memory_order_acquire) ||
+        (NowSec() - g_scriptedHandsSeenTime.load(std::memory_order_acquire)) < 0.08;
     if (d == 1 && g_inEyePass && frustum && g_xrOk && g_xr.Ready() && g_xrOriginSet && !scriptedArmsActive) {
         const xrs::InputState& in = g_xr.Input();
         if (in.handValid[0] || in.handValid[1]) {
@@ -769,7 +876,7 @@ static void d_RenderScene(void* self, float frameTime, void* frustum, void* worl
             bool hideLaser = (pState >= 1 && pState <= 7) || pState == 10;
             if (g_handAimEnabled && !vrphys::IsHolding() && !hideLaser) {
                 std::lock_guard<std::mutex> lk(g_aimMutex);
-                if (g_handAimValid && (inTerminalState || !g_aimDirectTouch)) {
+                if (g_handAimValid && !g_aimDirectTouch) {
                     ray.active    = true;
                     ray.hasTarget = inTerminalState ? false : g_aimHasTarget;
                     ray.length    = inTerminalState ? 2.0f : g_aimHitDist;
@@ -1245,7 +1352,6 @@ static PFN_EventUpdate   p_EventUpdate    = nullptr;
 static std::mutex g_audioHeadMutex;
 static float g_audioHead[12] = {};
 static std::atomic<bool> g_audioHeadValid{false};
-static int g_audioMode = 2; // 0=off, 1=HMD listener, 2=HMD listener + Steam Audio HRTF
 static int g_audioLogs = 0;
 
 static void UpdateAudioHeadFrame(const float oPos[3], float baseYaw,
@@ -1407,6 +1513,10 @@ static void InstallEngineHooks() {
             (void*)d_EntitySetMatrix, (void**)&o_EntitySetMatrix);
     install("_ZN7cLuxMap12CreateEntityERKSsS1_RKN3hpl7cMatrixIfEERKNS2_8cVector3IfEE",
             (void*)d_MapCreateEntity, (void**)&o_MapCreateEntity);
+    install("_ZN10cLuxPlayer15SetCameraPosAddEiRKN3hpl8cVector3IfEE",
+            (void*)d_SetCameraPosAdd, (void**)&o_SetCameraPosAdd);
+    install("_ZN18cGlobalScriptFuncs13RunGlobalFuncERKSsS1_S1_",
+            (void*)d_RunGlobalFunc, (void**)&o_RunGlobalFunc);
 
     p_gpBase            = (void**)dlsym(RTLD_DEFAULT, "gpBase");
     p_PlayerGetCharBody = (PFN_PlayerGetCharBody)dlsym(RTLD_DEFAULT, "_ZN10cLuxPlayer16GetCharacterBodyEv");
@@ -1645,6 +1755,50 @@ static void UpdateControllerInput() {
         bool headFlashKey = false;
         if (s_headFlashPulse > 0) { --s_headFlashPulse; headFlashKey = true; }
 
+        // Shoulder holster zone (shared source/shoulder_geometry_fy.inc):
+        // 7% haptic readiness buzz when hand enters left/right shoulder slot;
+        // grip press at shoulder opens quick inventory / Omni-Tool (Tab).
+        static bool   s_inShoulderPrev[2] = {false, false};
+        static bool   s_shoulderGripPrev[2] = {false, false};
+        static double s_shoulderBuzzTime[2] = {0.0, 0.0};
+        static double s_shoulderCooldown = 0.0;
+        static int    s_shoulderTabPulse = 0;
+        if (g_cfg.shoulderHolster && !inTerminal && !inRead && !inZoom &&
+            g_xr.View(0).valid && g_xr.View(1).valid) {
+            float headPos[3] = {
+                0.5f * (g_xr.View(0).pose.position.x + g_xr.View(1).pose.position.x),
+                0.5f * (g_xr.View(0).pose.position.y + g_xr.View(1).pose.position.y),
+                0.5f * (g_xr.View(0).pose.position.z + g_xr.View(1).pose.position.z)
+            };
+            const auto& q = g_xr.View(0).pose.orientation;
+            const float headYaw = std::atan2(2.0f * (q.w * q.y + q.x * q.z),
+                                             1.0f - 2.0f * (q.y * q.y + q.x * q.x));
+            const float grips[2] = { in.gripL, in.gripR };
+            const double now = NowSec();
+            for (int h = 0; h < 2; ++h) {
+                bool inSlot = false;
+                if (in.handValid[h]) {
+                    float hp[3] = { in.handPose[h].position.x, in.handPose[h].position.y, in.handPose[h].position.z };
+                    inSlot = vrcomfort::InShoulderSlot(h, headPos, headYaw, hp, g_worldScale);
+                }
+                if (inSlot && (!s_inShoulderPrev[h] || (now - s_shoulderBuzzTime[h]) > 0.14)) {
+                    g_xr.PulseHaptic(h, 0.07f, 0.025f);
+                    s_shoulderBuzzTime[h] = now;
+                }
+                bool gripDown = inSlot && (grips[h] > 0.65f);
+                if (gripDown && !s_shoulderGripPrev[h] && (now - s_shoulderCooldown) > 0.50) {
+                    s_shoulderCooldown = now;
+                    s_shoulderTabPulse = 2;
+                    g_xr.PulseHaptic(h, 0.35f, 0.035f);
+                    Log("Shoulder holster quick-inventory trigger (hand %d)", h);
+                }
+                s_inShoulderPrev[h] = inSlot;
+                s_shoulderGripPrev[h] = gripDown;
+            }
+        }
+        bool shoulderTabKey = false;
+        if (s_shoulderTabPulse > 0) { --s_shoulderTabPulse; shoulderTabKey = true; }
+
         // Turning (snap 30/45 deg or smooth), constrained prop drag, terminal cursor fallback, readable rotation
         int rx = 0, ry = 0;
 
@@ -1775,7 +1929,7 @@ static void UpdateControllerInput() {
         syncKey(g_ctrlPrev.space, !inTerminal && in.btnA, SDL_SCANCODE_SPACE, SDLK_SPACE);
         syncKey(g_ctrlPrev.lctrl, physCrouchKey || (!modalBack && (in.btnB || in.stickR)), SDL_SCANCODE_LCTRL, SDLK_LCTRL);
         syncKey(g_ctrlPrev.keyF,  headFlashKey || in.btnX, SDL_SCANCODE_F, SDLK_f);
-        syncKey(g_ctrlPrev.keyTab, in.btnY, SDL_SCANCODE_TAB, SDLK_TAB);
+        syncKey(g_ctrlPrev.keyTab, shoulderTabKey || in.btnY, SDL_SCANCODE_TAB, SDLK_TAB);
         syncKey(g_ctrlPrev.esc,   in.menu, SDL_SCANCODE_ESCAPE, SDLK_ESCAPE);
     }
 }

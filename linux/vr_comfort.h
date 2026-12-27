@@ -10,6 +10,8 @@ struct Settings {
     float worldScale       = 1.0f;  // 0.5 .. 2.0
     bool  physicalCrouch   = true;  // ducking HMD below standing height toggles crouch
     bool  headFlashlight   = true;  // hand near temple + trigger/grip toggles flashlight
+    bool  shoulderHolster  = true;  // over-shoulder reach with 7% haptic ready buzz -> Tab
+    bool  hideShake        = true;  // suppress camera bob (1) & shake (2) in VR
     int   audioMode        = 2;     // 0=off, 1=HMD listener, 2=binaural HRTF
     bool  handAim          = true;  // right-hand 3D laser aiming
     float terminalPullback = 0.32f; // m
@@ -18,6 +20,12 @@ struct Settings {
 
 // Load defaults from hpl3vr_vr_settings.ini (if present), then apply HPL3VR_* env overrides.
 void LoadSettings(Settings& out, void (*logFn)(const char*, ...));
+
+// Evaluate whether hand (0=left, 1=right) is inside the Windows asymmetric shoulder holster
+// volume (shared directly from source/shoulder_geometry_fy.inc).
+bool InShoulderSlot(int hand,
+                    const float headPos[3], float headYawRad,
+                    const float handPos[3], float worldScale);
 
 // Update vignette fade once per rendered frame (matching source/vignette.c.inc).
 void TickVignette(int mode, bool moving, bool smoothTurning, double nowSec);

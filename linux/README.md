@@ -61,6 +61,8 @@ LD_PRELOAD=/path/to/SOMA-VR/linux/libhpl3vr.so \
 | `HPL3VR_WORLD_SCALE` | `1.0` | VR world scale (`0.5`..`2.0`) |
 | `HPL3VR_PHYSICAL_CROUCH` | `1` | Ducking headset >34 cm below standing height toggles crouch (`0` to disable) |
 | `HPL3VR_HEAD_FLASHLIGHT` | `1` | Hand near side of headset + trigger/grip toggles flashlight with haptic tap (`0` to disable) |
+| `HPL3VR_SHOULDER_HOLSTER` | `1` | Over-shoulder reach with 7% haptic buzz + grip toggles quick inventory (`0` to disable) |
+| `HPL3VR_HIDE_SHAKE` | `1` | Suppress translational head-bob and screen shake in VR (`0` to restore) |
 | `HPL3VR_HAND_AIM` | `1` | Set to `0` to fall back to gaze aiming instead of right-hand laser aiming |
 | `HPL3VR_TERMINAL_PULLBACK` | `0.32` | VR camera pullback (metres) when focused on 3D terminals & keypads |
 | `HPL3VR_READ_PULLBACK` | `0.28` | VR camera pullback (metres) when inspecting readable objects |
@@ -95,20 +97,17 @@ Suggested bindings cover `/interaction_profiles/oculus/touch_controller` (also m
 
 ## Current Status & Known Limitations
 
-**Working (Milestone 2):**
-- OpenXR GLX session (`XrGraphicsBindingOpenGLXlibKHR`), swapchains, and frame loop
-- True stereo double-rendering via `hpl::cScene::RenderViewport` (full 3D scene, post-processing, 3D GUI, and 2D HUD) with direct asymmetric FOV crop into full-density eye swapchains
-- 6DOF head tracking (orientation + translation) with horizon lock
+**Working (Feature Parity Core):**
+- OpenXR GLX session (`XrGraphicsBindingOpenGLXlibKHR`), swapchains, haptics (`xrApplyHapticFeedback`), and frame loop (tested on both SteamVR and Monado)
+- True stereo double-rendering via `hpl::cScene::RenderViewport` with direct asymmetric FOV crop into full-density eye swapchains, 6DOF head tracking in both Euler and `eCameraRotateMode_Matrix` scripted sequences (WAU healing stations, camera animations), and comfort head-bob/shake suppression
 - Head-tracked floating 16:9 `XrCompositionLayerQuad` for intro screens, main menu, and pause menu
-- Renders even when the desktop window is unfocused (`GetWindowHasInputFocus`, `SDL_GetMouseFocus`, `SDL_GetKeyboardFocus`)
-- Skinned `HND5` 3D VR hands (`hand_left.skin`, `hand_right.skin`) with mipmapped `hands_human_skin.dds`, calibrated pose & finger axes (`defaults/hpl3vr_hand_calibration.ini`), `XR_EXT_hand_tracking` skeletal finger curl + analog trigger/grip fallback
-- Right-hand-anchored interaction raycast (`cGlobalScriptFuncs::GetClosestEntity` hook) with a depth-tested 3D aim laser and target reticle
-- Direct 3D hand-laser point-and-click on world terminals & keypads (`cGuiSetEntity::GetLocalGuiPosition` + `cImGui::End` 2D cursor filter) with smooth VR closeup pullback on terminals and readables
-- Physical 6DOF Newton hand grabbing for free objects (`ePlayerState_Grab` + unjointed bodies via `NewtonBodyGetFirstJoint`, `NewtonBodyAddForce`, `NewtonBodyAddTorque`, `NewtonBodySetVelocity`, `NewtonBodySetOmega`) and physical 3D hand drag for constrained joints (drawers, doors, levers, wheels)
+- Skinned `HND5` 3D VR hands with automatic story suit swaps (`human`, `diving`, `deepsea`, `deepsea_mutilated`), mipmapped `.dds` textures, calibrated pose/finger axes (`defaults/hpl3vr_hand_calibration.ini`), `XR_EXT_hand_tracking` skeletal finger curl + analog fallback, scene-aware hand lighting (`GetLightLevelAtPos`), and auto-hide during scripted `PlayerHands_*` animations (rescaled from `0.25x` to `1:1`)
+- Direct physical hand proximity touch (`<= 0.16m`) + right-hand 3D laser aiming on world interactions, terminals, and keypads (`GetClosestEntity`, `GetLocalGuiPosition`, `SendMouseVirtualPosition` relative-delta synthesis for comm-center radar, `cImGui::End` 2D cursor filter) with smooth VR closeup pullback & `1:1` readable scale
+- Physical 6DOF Newton grabbing for free objects with two-handed carry/stabilization, shared `source/authored_grips_el.inc` item grips/curls, and physical 3D hand drag for constrained joints (drawers, doors, levers, wheels)
+- Comfort & gestures: snap turning (30° default, `HPL3VR_TURN_MODE`), per-eye radial vignette (`source/vignette.c.inc`), physical crouch, head-touch flashlight, shoulder holster reach (`source/shoulder_geometry_fy.inc` + 7% buzz), HMD/left-hand locomotion modes, world scale, and `hpl3vr_vr_settings.ini`
 - 3D spatial audio via shared `source/audio_s.c` + `hpl::cLowLevelSoundFmod` hooks (HMD-tracked FMOD Ex listener + official upstream Valve Steam Audio 4.8.1 `libphonon.so` binaural HRTF)
+- GCC 4.8 COW `std::string` `cGlobalScriptFuncs::RunGlobalFunc` bridge (`VRAUDIO`, `VRCOMFORT`, `VRHAND`, `VRSCENE`, `VRUI`, `VRINPUT`)
 
-**Not yet ported (next milestones):**
-- Suit-specific hand mesh swaps (diving / deepsea / mutilated) and authored per-item grip snaps (`authored_grips_el.inc`)
-- Physical two-hand touch/poke interactions (direct button pushing, doors/levers via hand contact)
-- The `runtime/` AngelScript content overlay and GCC 4.8 COW `std::string` script bridge from `source/s26n.c`
-- Headset-native internal render resolution override / SMAA
+**Remaining differences vs. full Windows `runtime/` script overlay:**
+- Runs directly on unmodified Linux SOMA installs without requiring the 73-script `runtime/` AngelScript overlay (so Windows's in-game VR SETTINGS UI tab, native deferred-lit `cMeshEntity` hands, spatial 3D subtitles, and per-map scripted Omni-Tool/socket/physical-readable rewrites are not yet mounted)
+- Optional post-processing extras (SMAA, 120 Hz simulation rate, NVIDIA-only DFR eye-tracking foveation) are deferred

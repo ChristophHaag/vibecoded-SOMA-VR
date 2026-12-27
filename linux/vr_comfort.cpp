@@ -8,6 +8,13 @@
 #include <cstdlib>
 #include <cstring>
 
+// Direct reuse of Windows asymmetric shoulder holster geometry (source/shoulder_geometry_fy.inc)
+// with zero modifications to the Windows source file.
+namespace shoulder_geom {
+static float g_h576apSlotDepthScale = 1.0f;
+#include "../source/shoulder_geometry_fy.inc"
+} // namespace shoulder_geom
+
 namespace vrcomfort {
 
 #define GL_VERTEX_SHADER_       0x8B31
@@ -103,6 +110,10 @@ static void ParseIniFile(const char* path, Settings& s, void (*logFn)(const char
             s.physicalCrouch = (std::atoi(val) != 0); ++count;
         } else if (std::strcmp(p, "HeadFlashlight") == 0) {
             s.headFlashlight = (std::atoi(val) != 0); ++count;
+        } else if (std::strcmp(p, "ShoulderHolster") == 0) {
+            s.shoulderHolster = (std::atoi(val) != 0); ++count;
+        } else if (std::strcmp(p, "HideShake") == 0 || std::strcmp(p, "HideScreenShake") == 0) {
+            s.hideShake = (std::atoi(val) != 0); ++count;
         } else if (std::strcmp(p, "AudioMode") == 0) {
             int v = std::atoi(val);
             if (v >= 0 && v <= 2) { s.audioMode = v; ++count; }
@@ -150,6 +161,12 @@ void LoadSettings(Settings& out, void (*logFn)(const char*, ...)) {
     if (const char* v = getenv("HPL3VR_HEAD_FLASHLIGHT")) {
         out.headFlashlight = (std::atoi(v) != 0);
     }
+    if (const char* v = getenv("HPL3VR_SHOULDER_HOLSTER")) {
+        out.shoulderHolster = (std::atoi(v) != 0);
+    }
+    if (const char* v = getenv("HPL3VR_HIDE_SHAKE")) {
+        out.hideShake = (std::atoi(v) != 0);
+    }
     if (const char* v = getenv("HPL3VR_AUDIO_MODE")) {
         int m = std::atoi(v); if (m >= 0 && m <= 2) out.audioMode = m;
     }
@@ -162,6 +179,29 @@ void LoadSettings(Settings& out, void (*logFn)(const char*, ...)) {
     if (const char* v = getenv("HPL3VR_READ_PULLBACK")) {
         float f = std::strtof(v, nullptr); if (f >= 0.0f && f <= 1.5f) out.readPullback = f;
     }
+}
+
+bool InShoulderSlot(int hand,
+                    const float headPos[3], float headYawRad,
+                    const float handPos[3], float worldScale) {
+    if (hand < 0 || hand > 1 || !headPos || !handPos || !(worldScale > 0.1f)) return false;
+    // Transform hand delta from OpenXR LOCAL into HMD yaw-aligned torso frame (+X right, +Y up, +Z rear).
+    const float dx = handPos[0] - headPos[0];
+    const float dy = handPos[1] - headPos[1];
+    const float dz = handPos[2] - headPos[2];
+    const float c = std::cos(headYawRad), s = std::sin(headYawRad);
+    const float localX =  c * dx - s * dz;
+    const float localY =  dy;
+    const float localZ =  s * dx + c * dz;
+
+    // Shoulder slot centers in physical metres: ~22cm lateral, ~14cm below eyes, ~10cm behind head.
+    const float slotX = (hand == 0) ? -0.22f : +0.22f;
+    const float slotY = -0.14f;
+    const float slotZ =  0.10f;
+    const float score = shoulder_geom::s26fy_slot_score(
+        localX - slotX, localY - slotY, localZ - slotZ, 0.15f);
+    (void)&shoulder_geom::s26fz_deposit_score;
+    return score <= 1.0f;
 }
 
 static bool InitVignetteGL(void (*logFn)(const char*, ...)) {
