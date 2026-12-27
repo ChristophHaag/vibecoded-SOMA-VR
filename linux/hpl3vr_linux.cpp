@@ -151,6 +151,8 @@ static float g_worldScale = 1.0f;
 static float g_curCamBasePos[3] = {0, 0, 0};
 static float g_oCamPos[3] = {0, 0, 0};
 static bool  g_oCamPosValid = false;
+static float g_hmdCamMatrix[16] = {1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1};
+static bool  g_hmdCamMatrixValid = false;
 static float g_curPlayerYaw = 0.0f;
 static float g_baseYaw = 0.0f;
 static bool  g_baseYawInit = false;
@@ -446,6 +448,8 @@ using PFN_SetProj = void (*)(void* self, const float* proj);
 using PFN_GetWindowFocus = bool (*)(void* self);
 using PFN_SetRelMouse = void (*)(void* self, bool rel);
 using PFN_CameraFloat = void (*)(void* camera, float val);
+using PFN_CamUpdateMatrices = void (*)(void* camera);
+using PFN_PlayerAnalog = void (*)(void* player, int analogId, const float* vec3);
 
 struct HplVec3 { float x, y, z; };
 using PFN_GetClosestEntity = bool (*)(const float* avStart, const float* avDir,
@@ -488,6 +492,8 @@ static PFN_GetWindowFocus    o_GetWindowFocus    = nullptr;
 static PFN_SetRelMouse       o_SetRelMouse       = nullptr;
 static PFN_CameraFloat       o_CamAddYaw         = nullptr;
 static PFN_CameraFloat       o_CamSetYaw         = nullptr;
+static PFN_CamUpdateMatrices o_CamUpdateMatrices = nullptr;
+static PFN_PlayerAnalog      p_PlayerAnalog      = nullptr;
 static PFN_GetClosestEntity  o_GetClosestEntity  = nullptr;
 static PFN_MapHelperClosest  p_MapHelperClosest  = nullptr;
 static PFN_EntCanInteract    p_EntCanInteract    = nullptr;
@@ -1117,6 +1123,17 @@ static bool d_GetClosestEntity(const float* avStart, const float* avDir,
     return o_GetClosestEntity(avStart, avDir, afMaxDist, alInteractType, abCheckLOS, apOut);
 }
 
+static void d_CamUpdateMatrices(void* camera) {
+    o_CamUpdateMatrices(camera);
+    // Provide the live 6DOF HMD camera->world matrix (cCamera + 0xb0) to gameplay scripts
+    // outside eye render passes so Player.hps::UpdateFlashlightRotation() and
+    // UpdateFlashLightLOS() track full HMD pitch, yaw, and roll.
+    if (camera && camera == g_cameraObj && !g_inEyePass &&
+        g_xrOk && g_xr.Ready() && g_gameplayMode.load() && g_hmdCamMatrixValid) {
+        std::memcpy((uint8_t*)camera + 0xb0, g_hmdCamMatrix, sizeof(g_hmdCamMatrix));
+    }
+}
+
 static void d_CamAddYaw(void* camera, float delta) {
     if (camera && camera == g_cameraObj && g_xrOk && g_xr.Ready() && g_gameplayMode.load()) {
         if (g_baseYawInit) g_baseYaw += delta;
@@ -1715,6 +1732,12 @@ static void UpdateAudioHeadFrame(const float oPos[3], float baseYaw,
         head[9]  = -sy * r00 + cy * r20; head[10] = -sy * r01 + cy * r21; head[11] = -sy * r02 + cy * r22;
     }
 
+    g_hmdCamMatrix[0]  = head[3];  g_hmdCamMatrix[1]  = head[4];  g_hmdCamMatrix[2]  = head[5];  g_hmdCamMatrix[3]  = head[0];
+    g_hmdCamMatrix[4]  = head[6];  g_hmdCamMatrix[5]  = head[7];  g_hmdCamMatrix[6]  = head[8];  g_hmdCamMatrix[7]  = head[1];
+    g_hmdCamMatrix[8]  = head[9];  g_hmdCamMatrix[9]  = head[10]; g_hmdCamMatrix[10] = head[11]; g_hmdCamMatrix[11] = head[2];
+    g_hmdCamMatrix[12] = 0.0f;     g_hmdCamMatrix[13] = 0.0f;     g_hmdCamMatrix[14] = 0.0f;     g_hmdCamMatrix[15] = 1.0f;
+    g_hmdCamMatrixValid = true;
+
     {
         std::lock_guard<std::mutex> lk(g_audioHeadMutex);
         std::memcpy(g_audioHead, head, sizeof(head));
@@ -1811,6 +1834,10 @@ static void InstallEngineHooks() {
             (void*)d_CamAddYaw, (void**)&o_CamAddYaw);
     install("_ZN3hpl7cCamera6SetYawEf",
             (void*)d_CamSetYaw, (void**)&o_CamSetYaw);
+    install("_ZN3hpl7cCamera14UpdateMatricesEv",
+            (void*)d_CamUpdateMatrices, (void**)&o_CamUpdateMatrices);
+    p_PlayerAnalog = (PFN_PlayerAnalog)dlsym(
+        RTLD_DEFAULT, "_ZN10cLuxPlayer13OnAnalogInputEiRKN3hpl8cVector3IfEE");
 
     if (const char* ha = getenv("HPL3VR_HAND_AIM")) {
         g_handAimEnabled = (std::atoi(ha) != 0);
@@ -2082,24 +2109,54 @@ static void UpdateControllerInput() {
         const bool inZoom     = (pState == 18);
         const bool constrainedDrag = (pState >= 2 && pState <= 7) || (pState == 13);
 
-        // Gameplay locomotion (left thumbstick -> WASD; supports HMD-relative [0] or
-        // left-hand controller-relative [1] direction; in terminals drive Arrow keys)
-        float locX = in.moveX, locY = in.moveY;
-        if (!inTerminal && g_cfg.moveMode == 1 && in.handValid[0] && g_xr.View(0).valid) {
-            auto yawOf = [](const XrQuaternionf& q) {
-                return std::atan2(2.0f * (q.w * q.y + q.x * q.z),
-                                  1.0f - 2.0f * (q.y * q.y + q.x * q.x));
-            };
-            float dyaw = yawOf(in.handPose[0].orientation) - yawOf(g_xr.View(0).pose.orientation);
-            float c = std::cos(dyaw), s = std::sin(dyaw);
-            // Positive dyaw = controller rotated left of HMD -> move vector rotates left (+x right, +y fwd)
-            locX =  c * in.moveX - s * in.moveY;
-            locY =  s * in.moveX + c * in.moveY;
+        // Gameplay locomotion (matching source/s26n.c:4745-4810 & 19513-19524):
+        // Rotate deadzoned left-stick input by the tracked HMD yaw (moveMode==0) or left-hand
+        // controller yaw (moveMode==1) in LOCAL space, then dispatch smooth 360-deg analog
+        // movement via cLuxPlayer::OnAnalogInput(eAnalogType_Move=1) (raw Y on ladders).
+        float locX = 0.0f, locY = 0.0f;
+        if (!inTerminal) {
+            float r = std::sqrt(in.moveX * in.moveX + in.moveY * in.moveY);
+            if (r > 0.18f) {
+                float scaled = std::min(1.0f, (r - 0.18f) / 0.82f) / r;
+                float inX = in.moveX * scaled;
+                float inY = in.moveY * scaled;
+                float c = 1.0f, s = 0.0f;
+                const bool onLadder = (pState == 11);
+                if (!onLadder) {
+                    const bool useHand = (g_cfg.moveMode == 1) && in.handValid[0];
+                    const bool haveHmd = g_xr.View(0).valid;
+                    if (useHand || haveHmd) {
+                        const XrQuaternionf& q = useHand ? in.handPose[0].orientation
+                                                         : g_xr.View(0).pose.orientation;
+                        float fx = -2.0f * (q.x * q.z + q.w * q.y);
+                        float fz = -(1.0f - 2.0f * (q.x * q.x + q.y * q.y));
+                        float n  = std::sqrt(fx * fx + fz * fz);
+                        if (n > 0.15f) {
+                            c = -fz / n;
+                            s = -fx / n;
+                        }
+                    }
+                }
+                locX = c * inX - s * inY;
+                locY = s * inX + c * inY;
+            }
         }
-        syncKey(g_ctrlPrev.w, !inTerminal && locY >  0.30f, SDL_SCANCODE_W, SDLK_w);
-        syncKey(g_ctrlPrev.s, !inTerminal && locY < -0.30f, SDL_SCANCODE_S, SDLK_s);
-        syncKey(g_ctrlPrev.a, !inTerminal && locX < -0.30f, SDL_SCANCODE_A, SDLK_a);
-        syncKey(g_ctrlPrev.d, !inTerminal && locX >  0.30f, SDL_SCANCODE_D, SDLK_d);
+        bool analogDispatched = false;
+        void* playerObj = g_playerObj;
+        if (!playerObj && p_gpBase && *p_gpBase) {
+            playerObj = *(void**)((uint8_t*)(*p_gpBase) + 0x120);
+        }
+        if (!inTerminal && playerObj && p_PlayerAnalog) {
+            analogDispatched = true;
+            if (std::fabs(locX) > 0.01f || std::fabs(locY) > 0.01f) {
+                const float moveVec[3] = { locX, locY, 0.0f };
+                p_PlayerAnalog(playerObj, 1 /* eAnalogType_Move */, moveVec);
+            }
+        }
+        syncKey(g_ctrlPrev.w, !inTerminal && !analogDispatched && locY >  0.30f, SDL_SCANCODE_W, SDLK_w);
+        syncKey(g_ctrlPrev.s, !inTerminal && !analogDispatched && locY < -0.30f, SDL_SCANCODE_S, SDLK_s);
+        syncKey(g_ctrlPrev.a, !inTerminal && !analogDispatched && locX < -0.30f, SDL_SCANCODE_A, SDLK_a);
+        syncKey(g_ctrlPrev.d, !inTerminal && !analogDispatched && locX >  0.30f, SDL_SCANCODE_D, SDLK_d);
         syncKey(g_ctrlPrev.up,    inTerminal && in.moveY >  0.35f, SDL_SCANCODE_UP,    SDLK_UP);
         syncKey(g_ctrlPrev.down,  inTerminal && in.moveY < -0.35f, SDL_SCANCODE_DOWN,  SDLK_DOWN);
         syncKey(g_ctrlPrev.left,  inTerminal && in.moveX < -0.35f, SDL_SCANCODE_LEFT,  SDLK_LEFT);
