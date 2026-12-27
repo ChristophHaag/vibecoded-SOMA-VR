@@ -3,6 +3,7 @@
 #include <GL/gl.h>
 #include <GL/glx.h>
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -37,8 +38,10 @@ typedef void   (*PFN_AttachShader)(GLuint, GLuint);
 typedef void   (*PFN_LinkProgram)(GLuint);
 typedef void   (*PFN_UseProgram)(GLuint);
 typedef void   (*PFN_GenVertexArrays)(GLsizei, GLuint*);
+typedef void   (*PFN_DeleteVertexArrays)(GLsizei, const GLuint*);
 typedef void   (*PFN_BindVertexArray)(GLuint);
 typedef void   (*PFN_GenBuffers)(GLsizei, GLuint*);
+typedef void   (*PFN_DeleteBuffers)(GLsizei, const GLuint*);
 typedef void   (*PFN_BindBuffer)(GLenum, GLuint);
 typedef void   (*PFN_BufferData)(GLenum, ptrdiff_t, const void*, GLenum);
 typedef void   (*PFN_BufferSubData)(GLenum, ptrdiff_t, ptrdiff_t, const void*);
@@ -46,6 +49,7 @@ typedef void   (*PFN_VertexAttribPointer)(GLuint, GLint, GLenum, GLboolean, GLsi
 typedef void   (*PFN_EnableVertexAttribArray)(GLuint);
 typedef GLint  (*PFN_GetUniformLocation)(GLuint, const char*);
 typedef void   (*PFN_UniformMatrix4fv)(GLint, GLsizei, GLboolean, const GLfloat*);
+typedef void   (*PFN_Uniform1f)(GLint, GLfloat);
 typedef void   (*PFN_Uniform3f)(GLint, GLfloat, GLfloat, GLfloat);
 typedef void   (*PFN_Uniform4f)(GLint, GLfloat, GLfloat, GLfloat, GLfloat);
 typedef void   (*PFN_Uniform1i)(GLint, GLint);
@@ -61,8 +65,10 @@ static PFN_AttachShader            p_AttachShader = nullptr;
 static PFN_LinkProgram             p_LinkProgram = nullptr;
 static PFN_UseProgram              p_UseProgram = nullptr;
 static PFN_GenVertexArrays         p_GenVertexArrays = nullptr;
+static PFN_DeleteVertexArrays      p_DeleteVertexArrays = nullptr;
 static PFN_BindVertexArray         p_BindVertexArray = nullptr;
 static PFN_GenBuffers              p_GenBuffers = nullptr;
+static PFN_DeleteBuffers           p_DeleteBuffers = nullptr;
 static PFN_BindBuffer              p_BindBuffer = nullptr;
 static PFN_BufferData              p_BufferData = nullptr;
 static PFN_BufferSubData           p_BufferSubData = nullptr;
@@ -70,6 +76,7 @@ static PFN_VertexAttribPointer     p_VertexAttribPointer = nullptr;
 static PFN_EnableVertexAttribArray p_EnableVertexAttribArray = nullptr;
 static PFN_GetUniformLocation      p_GetUniformLocation = nullptr;
 static PFN_UniformMatrix4fv        p_UniformMatrix4fv = nullptr;
+static PFN_Uniform1f               p_Uniform1f = nullptr;
 static PFN_Uniform3f               p_Uniform3f = nullptr;
 static PFN_Uniform4f               p_Uniform4f = nullptr;
 static PFN_Uniform1i               p_Uniform1i = nullptr;
@@ -109,7 +116,7 @@ static bool            g_ready = false;
 static GLuint          g_prog = 0;
 static GLint           g_locMVP = -1, g_locModel = -1, g_locCol = -1;
 static GLint           g_locTex = -1, g_locHasTex = -1;
-static GLint           g_locBones = -1, g_locPivot = -1, g_locSkinned = -1, g_locUnlit = -1;
+static GLint           g_locBones = -1, g_locPivot = -1, g_locSkinned = -1, g_locUnlit = -1, g_locLight = -1;
 static GLuint          g_meshVao[2] = {0, 0}, g_meshVbo[2] = {0, 0};
 static int             g_meshVerts[2] = {0, 0};
 static HandSkin        g_skin[2];
@@ -118,6 +125,12 @@ static float           g_smoothCurl[2][5] = {};
 static GLuint          g_cubeVao = 0, g_cubeVbo = 0;
 static GLuint          g_rayVao = 0, g_rayVbo = 0;
 static GLuint          g_tex = 0;
+static std::atomic<int> g_wantFamily{(int)HandFamily::Human};
+static int              g_loadedFamily = -1;
+
+void SetHandFamily(HandFamily family) {
+    g_wantFamily.store((int)family, std::memory_order_release);
+}
 
 static const char* kVS =
     "#version 330 core\n"
@@ -164,6 +177,7 @@ static const char* kFS =
     "uniform sampler2D uTex;\n"
     "uniform int uHasTex;\n"
     "uniform int uUnlit;\n"
+    "uniform float uLight;\n"
     "out vec4 oFrag;\n"
     "void main() {\n"
     "  if (uUnlit != 0) {\n"
@@ -175,7 +189,7 @@ static const char* kFS =
     "  float d1 = max(dot(n, normalize(vec3(0.4, 0.85, 0.35))), 0.0);\n"
     "  float d2 = max(dot(n, normalize(vec3(-0.5, 0.3, -0.6))), 0.0);\n"
     "  vec3 base = (uHasTex != 0) ? texture(uTex, vUV).rgb : uCol.rgb;\n"
-    "  float lit = 0.28 + 0.58 * d1 + 0.18 * d2;\n"
+    "  float lit = (0.28 + 0.58 * d1 + 0.18 * d2) * uLight;\n"
     "  oFrag = vec4(base * lit, uCol.a);\n"
     "}\n";
 
@@ -636,8 +650,10 @@ static bool InitGL(void (*logFn)(const char*, ...)) {
     R(p_LinkProgram, "glLinkProgram")
     R(p_UseProgram, "glUseProgram")
     R(p_GenVertexArrays, "glGenVertexArrays")
+    R(p_DeleteVertexArrays, "glDeleteVertexArrays")
     R(p_BindVertexArray, "glBindVertexArray")
     R(p_GenBuffers, "glGenBuffers")
+    R(p_DeleteBuffers, "glDeleteBuffers")
     R(p_BindBuffer, "glBindBuffer")
     R(p_BufferData, "glBufferData")
     R(p_BufferSubData, "glBufferSubData")
@@ -645,6 +661,7 @@ static bool InitGL(void (*logFn)(const char*, ...)) {
     R(p_EnableVertexAttribArray, "glEnableVertexAttribArray")
     R(p_GetUniformLocation, "glGetUniformLocation")
     R(p_UniformMatrix4fv, "glUniformMatrix4fv")
+    R(p_Uniform1f, "glUniform1f")
     R(p_Uniform3f, "glUniform3f")
     R(p_Uniform4f, "glUniform4f")
     R(p_Uniform1i, "glUniform1i")
@@ -678,6 +695,7 @@ static bool InitGL(void (*logFn)(const char*, ...)) {
     g_locPivot   = p_GetUniformLocation(g_prog, "uPivot");
     g_locSkinned = p_GetUniformLocation(g_prog, "uSkinned");
     g_locUnlit   = p_GetUniformLocation(g_prog, "uUnlit");
+    g_locLight   = p_GetUniformLocation(g_prog, "uLight");
 
     const float h = 0.012f;
     const float cube[] = {
@@ -717,28 +735,74 @@ static bool InitGL(void (*logFn)(const char*, ...)) {
 
     const char* assetDir = getenv("HPL3VR_ASSETS_DIR");
     if (!assetDir || !assetDir[0]) assetDir = ".";
-    char pCal[512], pSL[512], pSR[512], pBL[512], pBR[512], pDDS[512], pTex[512];
+    char pCal[512];
     std::snprintf(pCal, sizeof(pCal), "%s/defaults/hpl3vr_hand_calibration.ini", assetDir);
-    std::snprintf(pSL,  sizeof(pSL),  "%s/hand_left.skin", assetDir);
-    std::snprintf(pSR,  sizeof(pSR),  "%s/hand_right.skin", assetDir);
+    LoadCalibrationIni(pCal, logFn);
+    g_ready = true;
+    return true;
+}
+
+static void LoadFamilyAssets(int fam, void (*logFn)(const char*, ...)) {
+    const char* assetDir = getenv("HPL3VR_ASSETS_DIR");
+    if (!assetDir || !assetDir[0]) assetDir = ".";
+
+    static const char* kSkinL[4] = {
+        "hand_left.skin",
+        "hand_diving_left.skin",
+        "hand_deepsea_left.skin",
+        "hand_deepsea_mutilated_left.skin",
+    };
+    static const char* kSkinR[4] = {
+        "hand_right.skin",
+        "hand_diving_right.skin",
+        "hand_deepsea_right.skin",
+        "hand_deepsea_mutilated_right.skin",
+    };
+    static const char* kTexDDS[4] = {
+        "hands_human_skin.dds",
+        "hands_diving.dds",
+        "hands_deepsea.dds",
+        "hands_deepsea_mutilated.dds",
+    };
+    static const char* kFamName[4] = { "human", "diving", "deepsea", "deepsea_mutilated" };
+
+    int f = (fam >= 0 && fam < 4) ? fam : 0;
+
+    for (int i = 0; i < 2; ++i) {
+        if (g_meshVao[i]) { p_DeleteVertexArrays(1, &g_meshVao[i]); g_meshVao[i] = 0; }
+        if (g_meshVbo[i]) { p_DeleteBuffers(1, &g_meshVbo[i]); g_meshVbo[i] = 0; }
+        g_meshVerts[i] = 0;
+        g_skin[i] = {};
+    }
+    if (g_tex) { glDeleteTextures(1, &g_tex); g_tex = 0; }
+
+    char pSL[512], pSR[512], pBL[512], pBR[512], pDDS[512], pTex[512];
+    std::snprintf(pSL,  sizeof(pSL),  "%s/%s", assetDir, kSkinL[f]);
+    std::snprintf(pSR,  sizeof(pSR),  "%s/%s", assetDir, kSkinR[f]);
     std::snprintf(pBL,  sizeof(pBL),  "%s/hand_left.bin", assetDir);
     std::snprintf(pBR,  sizeof(pBR),  "%s/hand_right.bin", assetDir);
-    std::snprintf(pDDS, sizeof(pDDS), "%s/hands_human_skin.dds", assetDir);
+    std::snprintf(pDDS, sizeof(pDDS), "%s/%s", assetDir, kTexDDS[f]);
     std::snprintf(pTex, sizeof(pTex), "%s/hand_skin.tex", assetDir);
 
-    LoadCalibrationIni(pCal, logFn);
     if (!LoadHandSkin(0, pSL, logFn)) LoadHandBin(0, pBL, logFn);
     if (!LoadHandSkin(1, pSR, logFn)) LoadHandBin(1, pBR, logFn);
     if (!LoadDDS(pDDS, logFn))        LoadHandTex(pTex, logFn);
 
-    g_ready = true;
+    g_loadedFamily = f;
     if (logFn) {
-        logFn("VR hands: renderer ready (L=%d[%s] R=%d[%s] tex=%u cal=%d)",
+        logFn("VR hands: active family=%s (L=%d[%s] R=%d[%s] tex=%u cal=%d)",
+              kFamName[f],
               g_meshVerts[0], g_skin[0].valid ? "skin" : "bin",
               g_meshVerts[1], g_skin[1].valid ? "skin" : "bin",
               g_tex, g_cal.loaded ? 1 : 0);
     }
-    return true;
+}
+
+static void EnsureFamilyLoaded(void (*logFn)(const char*, ...)) {
+    int want = g_wantFamily.load(std::memory_order_acquire);
+    if (want != g_loadedFamily) {
+        LoadFamilyAssets(want, logFn);
+    }
 }
 
 void XrPoseToWorld(const XrPosef& pose,
@@ -801,6 +865,7 @@ void Draw(const float* viewRowMajor, const float* projRowMajor,
     if (!viewRowMajor || !projRowMajor) return;
     if (!input.handValid[0] && !input.handValid[1]) return;
     if (!InitGL(logFn)) return;
+    EnsureFamilyLoaded(logFn);
 
     float V[16], P[16], VP[16];
     Transpose4x4(viewRowMajor, V);
@@ -868,6 +933,8 @@ void Draw(const float* viewRowMajor, const float* projRowMajor,
 
         p_UniformMatrix4fv(g_locMVP, 1, GL_FALSE, MVP);
         p_UniformMatrix4fv(g_locModel, 1, GL_FALSE, M);
+        float light = std::max(0.22f, std::min(1.45f, 0.22f + 0.88f * std::max(0.0f, input.handLight[h])));
+        p_Uniform1f(g_locLight, light);
 
         if (g_meshVerts[h] > 0 && g_meshVao[h] != 0) {
             if (g_skin[h].valid) {

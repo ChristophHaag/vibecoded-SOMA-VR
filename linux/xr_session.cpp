@@ -139,6 +139,7 @@ bool Session::CreateInstanceAndSystem() {
     R("xrGetActionStateVector2f",            (void**)&pGetActionStateVector2f);
     R("xrCreateActionSpace",                 (void**)&pCreateActionSpace);
     R("xrLocateSpace",                       (void**)&pLocateSpace);
+    R("xrApplyHapticFeedback",               (void**)&pApplyHapticFeedback);
     if (mHandTrackingEnabled) {
         R("xrCreateHandTrackerEXT",          (void**)&pCreateHandTracker);
         R("xrDestroyHandTrackerEXT",         (void**)&pDestroyHandTracker);
@@ -371,6 +372,8 @@ bool Session::CreateActions() {
     if (!mkAct("hand_r",    "Right Hand",    XR_ACTION_TYPE_POSE_INPUT,     &mActHandPose[1])) return false;
     if (!mkAct("aim_l",     "Left Aim",      XR_ACTION_TYPE_POSE_INPUT,     &mActAimPose[0]))  return false;
     if (!mkAct("aim_r",     "Right Aim",     XR_ACTION_TYPE_POSE_INPUT,     &mActAimPose[1]))  return false;
+    if (!mkAct("haptic_l",  "Left Haptic",   XR_ACTION_TYPE_VIBRATION_OUTPUT, &mActHaptic[0])) return false;
+    if (!mkAct("haptic_r",  "Right Haptic",  XR_ACTION_TYPE_VIBRATION_OUTPUT, &mActHaptic[1])) return false;
 
     auto pathOf = [&](const char* s) -> XrPath {
         XrPath p = XR_NULL_PATH;
@@ -409,6 +412,8 @@ bool Session::CreateActions() {
             { mActHandPose[1], pathOf("/user/hand/right/input/grip/pose") },
             { mActAimPose[0],  pathOf("/user/hand/left/input/aim/pose") },
             { mActAimPose[1],  pathOf("/user/hand/right/input/aim/pose") },
+            { mActHaptic[0],   pathOf("/user/hand/left/output/haptic") },
+            { mActHaptic[1],   pathOf("/user/hand/right/output/haptic") },
         };
         suggest("/interaction_profiles/oculus/touch_controller",
                 binds, (uint32_t)(sizeof(binds) / sizeof(binds[0])));
@@ -433,6 +438,8 @@ bool Session::CreateActions() {
             { mActHandPose[1], pathOf("/user/hand/right/input/grip/pose") },
             { mActAimPose[0],  pathOf("/user/hand/left/input/aim/pose") },
             { mActAimPose[1],  pathOf("/user/hand/right/input/aim/pose") },
+            { mActHaptic[0],   pathOf("/user/hand/left/output/haptic") },
+            { mActHaptic[1],   pathOf("/user/hand/right/output/haptic") },
         };
         suggest("/interaction_profiles/valve/index_controller",
                 binds, (uint32_t)(sizeof(binds) / sizeof(binds[0])));
@@ -447,6 +454,8 @@ bool Session::CreateActions() {
             { mActHandPose[1], pathOf("/user/hand/right/input/grip/pose") },
             { mActAimPose[0],  pathOf("/user/hand/left/input/aim/pose") },
             { mActAimPose[1],  pathOf("/user/hand/right/input/aim/pose") },
+            { mActHaptic[0],   pathOf("/user/hand/left/output/haptic") },
+            { mActHaptic[1],   pathOf("/user/hand/right/output/haptic") },
         };
         suggest("/interaction_profiles/khr/simple_controller",
                 binds, (uint32_t)(sizeof(binds) / sizeof(binds[0])));
@@ -679,6 +688,22 @@ void Session::SyncInput() {
             }
         }
     }
+}
+
+void Session::PulseHaptic(int hand, float amplitude, float durationSec, float frequencyHz) {
+    if (hand < 0 || hand > 1 || !mSessionRunning || !mActionsAttached || !pApplyHapticFeedback) return;
+    if (!mActHaptic[hand]) return;
+    XrHapticVibration vib{};
+    vib.type      = XR_TYPE_HAPTIC_VIBRATION;
+    vib.duration  = (XrDuration)(std::max(0.005f, std::min(1.0f, durationSec)) * 1e9f);
+    vib.frequency = (frequencyHz > 0.0f) ? frequencyHz : XR_FREQUENCY_UNSPECIFIED;
+    vib.amplitude = std::max(0.0f, std::min(1.0f, amplitude));
+
+    XrHapticActionInfo hai{};
+    hai.type          = XR_TYPE_HAPTIC_ACTION_INFO;
+    hai.action        = mActHaptic[hand];
+    hai.subactionPath = XR_NULL_PATH;
+    pApplyHapticFeedback(mSession, &hai, (const XrHapticBaseHeader*)&vib);
 }
 
 bool Session::Init(LogFn log) {

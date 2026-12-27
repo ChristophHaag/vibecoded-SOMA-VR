@@ -1,4 +1,5 @@
 #include "inline_hook.h"
+#include "vr_comfort.h"
 #include "vr_hands.h"
 #include "vr_physics.h"
 #include "xr_session.h"
@@ -152,6 +153,7 @@ static bool  g_oCamPosValid = false;
 static float g_curPlayerYaw = 0.0f;
 static float g_baseYaw = 0.0f;
 static bool  g_baseYawInit = false;
+static vrcomfort::Settings g_cfg;
 static int   g_turnMode = 1; // Windows parity: 0=smooth, 1=snap 30deg (default), 2=snap 45deg, 3=off
 static float g_turnSpeed = 38.0f;
 static int   g_iRenderDepth = 0;
@@ -413,6 +415,10 @@ using PFN_EntitySetScaleMul = void (*)(void* entity, const float* scale);
 using PFN_EntitySetMatrix   = void (*)(void* entity, const float* mtx);
 using PFN_PlayerGetCharBody = void* (*)(void* player);
 using PFN_CharBodyAddYaw    = void (*)(void* charBody, float delta);
+using PFN_MapCreateEntity   = void (*)(void* map, const void* nameStr, const void* fileStr,
+                                       const float* mtx, const float* scale);
+using PFN_MeshIsVisible     = bool (*)(void* meshEntity);
+using PFN_GetLightLevel     = float (*)(const float* pos, void* skipLight, float radiusAdd);
 
 static PFN_RenderViewport    o_RenderViewport    = nullptr;
 static PFN_RenderScene       o_RenderScene       = nullptr;
@@ -428,10 +434,17 @@ static PFN_ImGuiEnd          o_ImGuiEnd          = nullptr;
 static PFN_ImGuiSendVirtPos  o_ImGuiSendVirtPos  = nullptr;
 static PFN_EntitySetScaleMul o_EntitySetScaleMul = nullptr;
 static PFN_EntitySetMatrix   o_EntitySetMatrix   = nullptr;
+static PFN_MapCreateEntity   o_MapCreateEntity   = nullptr;
 static PFN_PlayerGetCharBody p_PlayerGetCharBody = nullptr;
 static PFN_CharBodyAddYaw    p_CharBodyAddYaw    = nullptr;
+static PFN_MeshIsVisible     p_MeshIsVisible     = nullptr;
+static PFN_GetLightLevel     p_GetLightLevel     = nullptr;
 static void**                p_gpBase            = nullptr;
 static void*                 g_playerObj         = nullptr;
+static std::atomic<double>   g_scriptedHandsSeenTime{0.0};
+static float                 g_handLightSmooth[2] = {0.85f, 0.85f};
+static bool                  g_prevAimHover = false;
+static bool                  g_prevPhysHold = false;
 
 // Tracked SOMA ePlayerState (0=Normal, 1=Grab, 2=Push, 3=Wheel, 4=Slide, 5=SwingDoor, 6=Lever, 7=Tear,
 //                            8=Terminal, 9=HandheldTerminal, 10=Read)
@@ -572,13 +585,41 @@ static void d_EntitySetScaleMul(void* entity, const float* scale) {
     o_EntitySetScaleMul(entity, scale);
 }
 
+static void d_MapCreateEntity(void* map, const void* nameStr, const void* fileStr,
+                              const float* mtx, const float* scale) {
+    if (nameStr && fileStr) {
+        // GCC 4.8 COW std::string stores char* _M_p directly at offset 0.
+        const char* name = *(const char* const*)nameStr;
+        const char* file = *(const char* const*)fileStr;
+        if (name && file && std::strncmp(name, "PlayerHands_", 12) == 0) {
+            vrhands::HandFamily fam = vrhands::HandFamily::Human;
+            if (std::strstr(file, "deepsea_mutilated"))      fam = vrhands::HandFamily::DeepSeaMutilated;
+            else if (std::strstr(file, "hands_deepsea"))     fam = vrhands::HandFamily::DeepSea;
+            else if (std::strstr(file, "hands_diving"))      fam = vrhands::HandFamily::Diving;
+            else if (std::strstr(file, "hands_human"))       fam = vrhands::HandFamily::Human;
+            vrhands::SetHandFamily(fam);
+            Log("Story hand model detected: %s (%s) -> family %d", name, file, (int)fam);
+        }
+    }
+    o_MapCreateEntity(map, nameStr, fileStr, mtx, scale);
+}
+
 static void d_EntitySetMatrix(void* entity, const float* mtx) {
     // PlayerHandsHandler.hps scales non-fullscale scripted first-person arms ("PlayerHands_*")
     // to 0.25x and offsets them by 0.25x from the camera for flatscreen wall avoidance.
-    // Restore 1:1 real-world human scale and camera-relative offset in stereo VR.
+    // Restore 1:1 real-world human scale and camera-relative offset in stereo VR, and detect
+    // when scripted arms are visibly animating so our VR hands auto-hide (Windows VRSCENE H parity).
     if (g_xrOk && entity && mtx) {
         const char* name = *(const char* const*)((const uint8_t*)entity + 0xb0);
         if (name && std::strncmp(name, "PlayerHands_", 12) == 0) {
+            if (p_MeshIsVisible) {
+                using GetMeshFn = void* (*)(void*);
+                void** vtbl = *(void***)entity;
+                void* mesh = vtbl ? ((GetMeshFn)vtbl[0xe8 / sizeof(void*)])(entity) : nullptr;
+                if (mesh && p_MeshIsVisible(mesh)) {
+                    g_scriptedHandsSeenTime.store(NowSec(), std::memory_order_release);
+                }
+            }
             float sx = std::sqrt(mtx[0]*mtx[0] + mtx[1]*mtx[1] + mtx[2]*mtx[2]);
             if (sx > 0.20f && sx < 0.30f) {
                 float fixed[16];
@@ -667,7 +708,9 @@ static void d_RenderScene(void* self, float frameTime, void* frustum, void* worl
     o_RenderScene(self, frameTime, frustum, world, settings, target, toPost, callbacks);
     // Draw tracked skinned VR hands + 3D aim laser into the 3D scene FBO
     // (while scene depth buffer is active, before post-processing runs).
-    if (d == 1 && g_inEyePass && frustum && g_xrOk && g_xr.Ready() && g_xrOriginSet) {
+    // Auto-hide VR hands while SOMA's scripted first-person arms are visibly animating.
+    const bool scriptedArmsActive = (NowSec() - g_scriptedHandsSeenTime.load(std::memory_order_acquire)) < 0.08;
+    if (d == 1 && g_inEyePass && frustum && g_xrOk && g_xr.Ready() && g_xrOriginSet && !scriptedArmsActive) {
         const xrs::InputState& in = g_xr.Input();
         if (in.handValid[0] || in.handValid[1]) {
             const float* viewMtx = (const float*)((const char*)frustum + off::kFrustumView);
@@ -678,6 +721,7 @@ static void d_RenderScene(void* self, float frameTime, void* frustum, void* worl
                 hfi.handValid[h]   = in.handValid[h];
                 hfi.handPose[h]    = in.handPose[h];
                 hfi.fingerValid[h] = in.fingerValid[h];
+                hfi.handLight[h]   = g_handLightSmooth[h];
                 for (int f = 0; f < 5; ++f) hfi.fingerCurl[h][f] = in.fingerCurl[h][f];
             }
             hfi.trigger[0] = in.triggerL; hfi.trigger[1] = in.triggerR;
@@ -706,6 +750,9 @@ static void d_RenderScene(void* self, float frameTime, void* frustum, void* worl
                           g_xrOrigin, g_worldScale,
                           hfi, &ray, Log);
         }
+    }
+    if (d == 1 && g_inEyePass && g_xrOk && g_xr.Ready() && g_gameplayMode.load()) {
+        vrcomfort::DrawVignette(g_cfg.vignetteMode, Log);
     }
     --g_iRenderDepth;
 }
@@ -1034,8 +1081,13 @@ static void d_RenderViewport(void* scene, void* viewport, float frameTime, uint3
         CaptureEye(eye, true);
     }
 
-    // Update live 6DOF HMD audio frame, right-hand aim pose, and 6DOF Newton physics grab.
+    // Update live 6DOF HMD audio frame, right-hand aim pose, comfort vignette, and 6DOF Newton physics grab.
     if (g_xrOk && g_xr.Ready()) {
+        const xrs::InputState& vin = g_xr.Input();
+        const bool moving = (std::fabs(vin.moveX) > 0.18f) || (std::fabs(vin.moveY) > 0.18f);
+        const bool smoothTurn = (g_turnMode == 0) && (std::fabs(vin.turnX) > 0.18f);
+        vrcomfort::TickVignette(g_cfg.vignetteMode, moving, smoothTurn, NowSec());
+
         UpdateAudioHeadFrame(viewBasePos, baseYaw, rotMode == 1 ? oRotMtx : nullptr,
                              g_xr.View(0), g_xr.View(1));
         if (g_xrOriginSet) {
@@ -1060,6 +1112,37 @@ static void d_RenderViewport(void* scene, void* viewport, float frameTime, uint3
                                                     g_xrOrigin, g_worldScale, gripPos, gripRot);
             vrphys::SetEnabled(true);
             vrphys::Tick(gripOk, gripPos, gripRot, in.triggerR > 0.35f || in.gripR > 0.45f);
+
+            // Sample real SOMA scene lighting at each tracked hand for natural shading.
+            if (p_GetLightLevel) {
+                for (int h = 0; h < 2; ++h) {
+                    if (!in.handValid[h]) continue;
+                    float hp[3];
+                    vrhands::XrPoseToWorld(in.handPose[h], viewBasePos, baseYaw,
+                                           g_xrOrigin, g_worldScale, hp, nullptr, nullptr);
+                    float ll = p_GetLightLevel(hp, nullptr, 0.25f);
+                    if (std::isfinite(ll)) {
+                        ll = std::max(0.0f, std::min(1.5f, ll));
+                        g_handLightSmooth[h] += (ll - g_handLightSmooth[h]) * 0.15f;
+                    }
+                }
+            }
+
+            // Controller haptics on rising interactable hover and physics grab latch.
+            bool curHover = false;
+            {
+                std::lock_guard<std::mutex> lk(g_aimMutex);
+                curHover = g_aimHasTarget && g_handAimValid;
+            }
+            const bool curHold = vrphys::IsHolding();
+            if (curHover && !g_prevAimHover && !curHold) {
+                g_xr.PulseHaptic(1, 0.18f, 0.018f);
+            }
+            if (curHold && !g_prevPhysHold) {
+                g_xr.PulseHaptic(1, 0.45f, 0.040f);
+            }
+            g_prevAimHover = curHover;
+            g_prevPhysHold = curHold;
         }
     }
 
@@ -1277,10 +1360,14 @@ static void InstallEngineHooks() {
             (void*)d_EntitySetScaleMul, (void**)&o_EntitySetScaleMul);
     install("_ZN10iLuxEntity9SetMatrixERKN3hpl7cMatrixIfEE",
             (void*)d_EntitySetMatrix, (void**)&o_EntitySetMatrix);
+    install("_ZN7cLuxMap12CreateEntityERKSsS1_RKN3hpl7cMatrixIfEERKNS2_8cVector3IfEE",
+            (void*)d_MapCreateEntity, (void**)&o_MapCreateEntity);
 
     p_gpBase            = (void**)dlsym(RTLD_DEFAULT, "gpBase");
     p_PlayerGetCharBody = (PFN_PlayerGetCharBody)dlsym(RTLD_DEFAULT, "_ZN10cLuxPlayer16GetCharacterBodyEv");
     p_CharBodyAddYaw    = (PFN_CharBodyAddYaw)dlsym(RTLD_DEFAULT, "_ZN3hpl14iCharacterBody6AddYawEf");
+    p_MeshIsVisible     = (PFN_MeshIsVisible)dlsym(RTLD_DEFAULT, "_ZN3hpl11cMeshEntity9IsVisibleEv");
+    p_GetLightLevel     = (PFN_GetLightLevel)dlsym(RTLD_DEFAULT, "_ZN18cGlobalScriptFuncs18GetLightLevelAtPosERKN3hpl8cVector3IfEEPNS0_6iLightEf");
     vrphys::InstallHooks(Log);
 
     if (const char* am = getenv("HPL3VR_AUDIO_MODE")) {
@@ -1440,15 +1527,78 @@ static void UpdateControllerInput() {
         const bool inZoom     = (pState == 18);
         const bool constrainedDrag = (pState >= 2 && pState <= 7);
 
-        // Gameplay locomotion (left thumbstick -> WASD; in terminals drive Arrow keys for ImGui tuning/navigation)
-        syncKey(g_ctrlPrev.w, !inTerminal && in.moveY >  0.30f, SDL_SCANCODE_W, SDLK_w);
-        syncKey(g_ctrlPrev.s, !inTerminal && in.moveY < -0.30f, SDL_SCANCODE_S, SDLK_s);
-        syncKey(g_ctrlPrev.a, !inTerminal && in.moveX < -0.30f, SDL_SCANCODE_A, SDLK_a);
-        syncKey(g_ctrlPrev.d, !inTerminal && in.moveX >  0.30f, SDL_SCANCODE_D, SDLK_d);
+        // Gameplay locomotion (left thumbstick -> WASD; supports HMD-relative [0] or
+        // left-hand controller-relative [1] direction; in terminals drive Arrow keys)
+        float locX = in.moveX, locY = in.moveY;
+        if (!inTerminal && g_cfg.moveMode == 1 && in.handValid[0] && g_xr.View(0).valid) {
+            auto yawOf = [](const XrQuaternionf& q) {
+                return std::atan2(2.0f * (q.w * q.y + q.x * q.z),
+                                  1.0f - 2.0f * (q.y * q.y + q.x * q.x));
+            };
+            float dyaw = yawOf(in.handPose[0].orientation) - yawOf(g_xr.View(0).pose.orientation);
+            float c = std::cos(dyaw), s = std::sin(dyaw);
+            // Positive dyaw = controller rotated left of HMD -> move vector rotates left (+x right, +y fwd)
+            locX =  c * in.moveX - s * in.moveY;
+            locY =  s * in.moveX + c * in.moveY;
+        }
+        syncKey(g_ctrlPrev.w, !inTerminal && locY >  0.30f, SDL_SCANCODE_W, SDLK_w);
+        syncKey(g_ctrlPrev.s, !inTerminal && locY < -0.30f, SDL_SCANCODE_S, SDLK_s);
+        syncKey(g_ctrlPrev.a, !inTerminal && locX < -0.30f, SDL_SCANCODE_A, SDLK_a);
+        syncKey(g_ctrlPrev.d, !inTerminal && locX >  0.30f, SDL_SCANCODE_D, SDLK_d);
         syncKey(g_ctrlPrev.up,    inTerminal && in.moveY >  0.35f, SDL_SCANCODE_UP,    SDLK_UP);
         syncKey(g_ctrlPrev.down,  inTerminal && in.moveY < -0.35f, SDL_SCANCODE_DOWN,  SDLK_DOWN);
         syncKey(g_ctrlPrev.left,  inTerminal && in.moveX < -0.35f, SDL_SCANCODE_LEFT,  SDLK_LEFT);
         syncKey(g_ctrlPrev.right, inTerminal && in.moveX >  0.35f, SDL_SCANCODE_RIGHT, SDLK_RIGHT);
+
+        // Physical crouch: ducking HMD >34cm below standing origin toggles SOMA crouch (hysteresis 24cm).
+        static bool s_physCrouched = false;
+        static int  s_physCrouchPulse = 0;
+        if (g_cfg.physicalCrouch && g_xrOriginSet && (pState == 0 || pState == 1) &&
+            g_xr.View(0).valid && g_xr.View(1).valid) {
+            float headY = 0.5f * (g_xr.View(0).pose.position.y + g_xr.View(1).pose.position.y);
+            float dropY = (g_xrOrigin[1] - headY) * g_worldScale;
+            bool want = s_physCrouched ? (dropY > 0.24f) : (dropY > 0.34f);
+            if (want != s_physCrouched) {
+                s_physCrouched = want;
+                s_physCrouchPulse = 2; // hold LeftControl briefly so SOMA toggles crouch reliably
+                Log("Physical crouch -> %s (drop=%.2fm)", want ? "CROUCH" : "STAND", dropY);
+            }
+        } else if (!g_cfg.physicalCrouch) {
+            s_physCrouched = false;
+        }
+        bool physCrouchKey = false;
+        if (s_physCrouchPulse > 0) { --s_physCrouchPulse; physCrouchKey = true; }
+
+        // Head-touch flashlight gesture: hand near side of headset + trigger/grip toggles flashlight (F).
+        static bool   s_headFlashPrev[2] = {false, false};
+        static double s_headFlashCooldown = 0.0;
+        static int    s_headFlashPulse = 0;
+        if (g_cfg.headFlashlight && !inTerminal && !inRead && !inZoom &&
+            g_xr.View(0).valid && g_xr.View(1).valid) {
+            float hx = 0.5f * (g_xr.View(0).pose.position.x + g_xr.View(1).pose.position.x);
+            float hy = 0.5f * (g_xr.View(0).pose.position.y + g_xr.View(1).pose.position.y);
+            float hz = 0.5f * (g_xr.View(0).pose.position.z + g_xr.View(1).pose.position.z);
+            const float act[2] = { std::max(in.triggerL, in.gripL), std::max(in.triggerR, in.gripR) };
+            for (int h = 0; h < 2; ++h) {
+                bool nearHead = false;
+                if (in.handValid[h]) {
+                    float dx = in.handPose[h].position.x - hx;
+                    float dy = in.handPose[h].position.y - hy;
+                    float dz = in.handPose[h].position.z - hz;
+                    nearHead = (dx*dx + dy*dy + dz*dz) < (0.18f * 0.18f);
+                }
+                bool cur = nearHead && (act[h] > 0.65f);
+                if (cur && !s_headFlashPrev[h] && (NowSec() - s_headFlashCooldown) > 0.45) {
+                    s_headFlashCooldown = NowSec();
+                    s_headFlashPulse = 2;
+                    g_xr.PulseHaptic(h, 0.35f, 0.03f);
+                    Log("Head-touch flashlight toggle (hand %d)", h);
+                }
+                s_headFlashPrev[h] = cur;
+            }
+        }
+        bool headFlashKey = false;
+        if (s_headFlashPulse > 0) { --s_headFlashPulse; headFlashKey = true; }
 
         // Turning (snap 30/45 deg or smooth), constrained prop drag, terminal cursor fallback, readable rotation
         int rx = 0, ry = 0;
@@ -1578,8 +1728,8 @@ static void UpdateControllerInput() {
         syncKey(g_ctrlPrev.shift, (in.gripL > 0.50f) || in.stickL, SDL_SCANCODE_LSHIFT, SDLK_LSHIFT);
         syncKey(g_ctrlPrev.keyE,  in.gripR > 0.50f, SDL_SCANCODE_E, SDLK_e);
         syncKey(g_ctrlPrev.space, !inTerminal && in.btnA, SDL_SCANCODE_SPACE, SDLK_SPACE);
-        syncKey(g_ctrlPrev.lctrl, !modalBack && (in.btnB || in.stickR), SDL_SCANCODE_LCTRL, SDLK_LCTRL);
-        syncKey(g_ctrlPrev.keyF,  in.btnX, SDL_SCANCODE_F, SDLK_f);
+        syncKey(g_ctrlPrev.lctrl, physCrouchKey || (!modalBack && (in.btnB || in.stickR)), SDL_SCANCODE_LCTRL, SDLK_LCTRL);
+        syncKey(g_ctrlPrev.keyF,  headFlashKey || in.btnX, SDL_SCANCODE_F, SDLK_f);
         syncKey(g_ctrlPrev.keyTab, in.btnY, SDL_SCANCODE_TAB, SDLK_TAB);
         syncKey(g_ctrlPrev.esc,   in.menu, SDL_SCANCODE_ESCAPE, SDLK_ESCAPE);
     }
@@ -1599,26 +1749,18 @@ static void OnLoad() {
     g_sbsFallback = (sbs && sbs[0] == '1');
     const char* noxr = getenv("HPL3VR_NO_XR");
     g_noXr = (noxr && noxr[0] == '1');
-    const char* ts = getenv("HPL3VR_TURN_SPEED");
-    if (ts && ts[0]) {
-        float v = std::strtof(ts, nullptr);
-        if (v > 1.0f && v < 300.0f) g_turnSpeed = v;
-    }
-    if (const char* tm = getenv("HPL3VR_TURN_MODE")) {
-        int v = std::atoi(tm);
-        if (v >= 0 && v <= 3) g_turnMode = v;
-    }
-    if (const char* tp = getenv("HPL3VR_TERMINAL_PULLBACK")) {
-        float v = std::strtof(tp, nullptr);
-        if (v >= 0.0f && v <= 1.5f) g_terminalPullback = v;
-    }
-    if (const char* rp = getenv("HPL3VR_READ_PULLBACK")) {
-        float v = std::strtof(rp, nullptr);
-        if (v >= 0.0f && v <= 1.5f) g_readPullback = v;
-    }
+    vrcomfort::LoadSettings(g_cfg, Log);
+    g_turnMode         = g_cfg.turnMode;
+    g_turnSpeed        = g_cfg.turnSpeed;
+    g_worldScale       = g_cfg.worldScale;
+    g_audioMode        = g_cfg.audioMode;
+    g_handAimEnabled   = g_cfg.handAim;
+    g_terminalPullback = g_cfg.terminalPullback;
+    g_readPullback     = g_cfg.readPullback;
 
-    Log("=== libhpl3vr.so loaded into SOMA (SBS=%d NO_XR=%d) ===",
-        g_sbsFallback ? 1 : 0, g_noXr ? 1 : 0);
+    Log("=== libhpl3vr.so loaded into SOMA (SBS=%d NO_XR=%d turnMode=%d vig=%d moveMode=%d scale=%.2f) ===",
+        g_sbsFallback ? 1 : 0, g_noXr ? 1 : 0,
+        g_turnMode, g_cfg.vignetteMode, g_cfg.moveMode, g_worldScale);
     const char* rt = getenv("XR_RUNTIME_JSON");
     Log("XR_RUNTIME_JSON=%s", rt ? rt : "(unset)");
 

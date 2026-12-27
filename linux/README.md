@@ -56,6 +56,11 @@ LD_PRELOAD=/path/to/SOMA-VR/linux/libhpl3vr.so \
 | `HPL3VR_LOG` | `/tmp/hpl3vr_linux.log` | Mod diagnostic log path |
 | `HPL3VR_TURN_MODE` | `1` | `0` = smooth turn, `1` = snap 30° (default), `2` = snap 45°, `3` = off (matches Windows `TurnMode`) |
 | `HPL3VR_TURN_SPEED` | `38.0` | Right-thumbstick smooth turn sensitivity (when `HPL3VR_TURN_MODE=0`) |
+| `HPL3VR_VIGNETTE` | `0` | Comfort vignette during movement/smooth-turn: `0` = off, `1` = light, `2` = medium, `3` = always |
+| `HPL3VR_MOVE_MODE` | `0` | `0` = HMD-relative locomotion, `1` = left-hand controller-relative locomotion |
+| `HPL3VR_WORLD_SCALE` | `1.0` | VR world scale (`0.5`..`2.0`) |
+| `HPL3VR_PHYSICAL_CROUCH` | `1` | Ducking headset >34 cm below standing height toggles crouch (`0` to disable) |
+| `HPL3VR_HEAD_FLASHLIGHT` | `1` | Hand near side of headset + trigger/grip toggles flashlight with haptic tap (`0` to disable) |
 | `HPL3VR_HAND_AIM` | `1` | Set to `0` to fall back to gaze aiming instead of right-hand laser aiming |
 | `HPL3VR_TERMINAL_PULLBACK` | `0.32` | VR camera pullback (metres) when focused on 3D terminals & keypads |
 | `HPL3VR_READ_PULLBACK` | `0.28` | VR camera pullback (metres) when inspecting readable objects |

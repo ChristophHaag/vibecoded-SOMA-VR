@@ -4,6 +4,16 @@
 
 namespace vrhands {
 
+enum class HandFamily {
+    Human = 0,
+    Diving = 1,
+    DeepSea = 2,
+    DeepSeaMutilated = 3,
+};
+
+// Request a story-specific hand family (reloads skinned mesh + DDS on the GL thread).
+void SetHandFamily(HandFamily family);
+
 struct HandFrameInput {
     bool    handValid[2] = {false, false};
     XrPosef handPose[2]{};
@@ -14,6 +24,8 @@ struct HandFrameInput {
     // Optional contact-grip override (e.g. while holding a physics object)
     bool    curlOverrideValid[2] = {false, false};
     float   curlOverride[2][5] = {};
+    // Scene light level multiplier sampled at each hand (1.0 = neutral)
+    float   handLight[2] = {1.0f, 1.0f};
 };
 
 struct AimRayVisual {

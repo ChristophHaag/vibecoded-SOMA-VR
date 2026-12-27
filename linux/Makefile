@@ -6,7 +6,7 @@ LDFLAGS := -shared -Wl,--no-as-needed
 LIBS := -ldl -lpthread -lGL -lGLX -lX11 -lcapstone -lm
 
 TARGET := libhpl3vr.so
-SRCS := hpl3vr_linux.cpp xr_session.cpp inline_hook.cpp vr_hands.cpp vr_physics.cpp
+SRCS := hpl3vr_linux.cpp xr_session.cpp inline_hook.cpp vr_hands.cpp vr_physics.cpp vr_comfort.cpp
 OBJS := $(SRCS:.cpp=.o) audio_s.o
 
 all: $(TARGET)
@@ -14,7 +14,7 @@ all: $(TARGET)
 $(TARGET): $(OBJS)
 	$(CXX) $(LDFLAGS) -o $@ $^ $(LIBS)
 
-%.o: %.cpp xr_session.h inline_hook.h vr_hands.h vr_physics.h
+%.o: %.cpp xr_session.h inline_hook.h vr_hands.h vr_physics.h vr_comfort.h
 	$(CXX) $(CXXFLAGS) -c -o $@ $<
 
 audio_s.o: ../source/audio_s.c audio_deps_linux.h

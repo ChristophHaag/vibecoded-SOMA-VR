@@ -54,6 +54,7 @@ public:
 
     void SyncInput();
     const InputState& Input() const { return mInput; }
+    void PulseHaptic(int hand, float amplitude, float durationSec = 0.03f, float frequencyHz = 0.0f);
 
     void SubmitEye(int eye, GLuint srcFbo, int srcW, int srcH);
     void SubmitQuad(GLuint srcFbo, int srcW, int srcH,
@@ -135,6 +136,7 @@ private:
     XrSpace     mHandSpace[2]   = {XR_NULL_HANDLE, XR_NULL_HANDLE};
     XrAction    mActAimPose[2]  = {XR_NULL_HANDLE, XR_NULL_HANDLE};
     XrSpace     mAimSpace[2]    = {XR_NULL_HANDLE, XR_NULL_HANDLE};
+    XrAction    mActHaptic[2]   = {XR_NULL_HANDLE, XR_NULL_HANDLE};
     bool        mActionsAttached = false;
 
     // Optional XR_EXT_hand_tracking support
@@ -182,6 +184,7 @@ private:
     PFN_xrGetActionStateVector2f          pGetActionStateVector2f = nullptr;
     PFN_xrCreateActionSpace               pCreateActionSpace = nullptr;
     PFN_xrLocateSpace                     pLocateSpace = nullptr;
+    PFN_xrApplyHapticFeedback             pApplyHapticFeedback = nullptr;
 
     typedef void (*PFN_GenFramebuffers)(GLsizei, GLuint*);
     typedef void (*PFN_BindFramebuffer)(GLenum, GLuint);
