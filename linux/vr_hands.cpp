@@ -124,7 +124,7 @@ static HandCalibration g_cal;
 static float           g_smoothCurl[2][5] = {};
 static GLuint          g_cubeVao = 0, g_cubeVbo = 0;
 static GLuint          g_rayVao = 0, g_rayVbo = 0;
-static GLuint          g_tex = 0;
+static GLuint          g_tex[2] = {0, 0};
 static std::atomic<int> g_wantFamily{(int)HandFamily::Human};
 static int              g_loadedFamily = -1;
 
@@ -315,7 +315,7 @@ static void LoadCalibrationIni(const char* path, void (*logFn)(const char*, ...)
     }
 }
 
-static bool LoadDDS(const char* path, void (*logFn)(const char*, ...)) {
+static bool LoadDDS(const char* path, GLuint& outTex, void (*logFn)(const char*, ...)) {
     FILE* f = fopen(path, "rb");
     if (!f) return false;
     fseek(f, 0, SEEK_END);
@@ -354,8 +354,8 @@ static bool LoadDDS(const char* path, void (*logFn)(const char*, ...)) {
         return false;
     }
 
-    glGenTextures(1, &g_tex);
-    glBindTexture(GL_TEXTURE_2D, g_tex);
+    glGenTextures(1, &outTex);
+    glBindTexture(GL_TEXTURE_2D, outTex);
     uint32_t off = 128, lw = w, lh = h, uploaded = 0;
     for (uint32_t i = 0; i < mips; ++i) {
         uint32_t sz = ((lw + 3) / 4) * ((lh + 3) / 4) * blockBytes;
@@ -380,7 +380,7 @@ static bool LoadDDS(const char* path, void (*logFn)(const char*, ...)) {
     return uploaded > 0;
 }
 
-static bool LoadHandTex(const char* path, void (*logFn)(const char*, ...)) {
+static bool LoadHandTex(const char* path, GLuint& outTex, void (*logFn)(const char*, ...)) {
     FILE* f = fopen(path, "rb");
     if (!f) return false;
     uint32_t hdr[5] = {};
@@ -400,8 +400,8 @@ static bool LoadHandTex(const char* path, void (*logFn)(const char*, ...)) {
         std::free(data);
         return false;
     }
-    glGenTextures(1, &g_tex);
-    glBindTexture(GL_TEXTURE_2D, g_tex);
+    glGenTextures(1, &outTex);
+    glBindTexture(GL_TEXTURE_2D, outTex);
     p_CompressedTexImage2D(GL_TEXTURE_2D, 0, (GLenum)fmt, (GLsizei)w, (GLsizei)h, 0, (GLsizei)bytes, data);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
@@ -758,11 +758,19 @@ static void LoadFamilyAssets(int fam, void (*logFn)(const char*, ...)) {
         "hand_deepsea_right.skin",
         "hand_deepsea_mutilated_right.skin",
     };
-    static const char* kTexDDS[4] = {
+    // Match source/s26n.c:6044-6047: mutilated family is asymmetrical (left stump uses
+    // hands_deepsea_mutilated.dds, surviving right hand uses hands_deepsea.dds).
+    static const char* kTexDDSL[4] = {
         "hands_human_skin.dds",
         "hands_diving.dds",
         "hands_deepsea.dds",
         "hands_deepsea_mutilated.dds",
+    };
+    static const char* kTexDDSR[4] = {
+        "hands_human_skin.dds",
+        "hands_diving.dds",
+        "hands_deepsea.dds",
+        "hands_deepsea.dds",
     };
     static const char* kFamName[4] = { "human", "diving", "deepsea", "deepsea_mutilated" };
 
@@ -774,27 +782,35 @@ static void LoadFamilyAssets(int fam, void (*logFn)(const char*, ...)) {
         g_meshVerts[i] = 0;
         g_skin[i] = {};
     }
-    if (g_tex) { glDeleteTextures(1, &g_tex); g_tex = 0; }
+    if (g_tex[1] && g_tex[1] != g_tex[0]) glDeleteTextures(1, &g_tex[1]);
+    if (g_tex[0]) glDeleteTextures(1, &g_tex[0]);
+    g_tex[0] = g_tex[1] = 0;
 
-    char pSL[512], pSR[512], pBL[512], pBR[512], pDDS[512], pTex[512];
-    std::snprintf(pSL,  sizeof(pSL),  "%s/%s", assetDir, kSkinL[f]);
-    std::snprintf(pSR,  sizeof(pSR),  "%s/%s", assetDir, kSkinR[f]);
-    std::snprintf(pBL,  sizeof(pBL),  "%s/hand_left.bin", assetDir);
-    std::snprintf(pBR,  sizeof(pBR),  "%s/hand_right.bin", assetDir);
-    std::snprintf(pDDS, sizeof(pDDS), "%s/%s", assetDir, kTexDDS[f]);
-    std::snprintf(pTex, sizeof(pTex), "%s/hand_skin.tex", assetDir);
+    char pSL[512], pSR[512], pBL[512], pBR[512], pDDSL[512], pDDSR[512], pTex[512];
+    std::snprintf(pSL,   sizeof(pSL),   "%s/%s", assetDir, kSkinL[f]);
+    std::snprintf(pSR,   sizeof(pSR),   "%s/%s", assetDir, kSkinR[f]);
+    std::snprintf(pBL,   sizeof(pBL),   "%s/hand_left.bin", assetDir);
+    std::snprintf(pBR,   sizeof(pBR),   "%s/hand_right.bin", assetDir);
+    std::snprintf(pDDSL, sizeof(pDDSL), "%s/%s", assetDir, kTexDDSL[f]);
+    std::snprintf(pDDSR, sizeof(pDDSR), "%s/%s", assetDir, kTexDDSR[f]);
+    std::snprintf(pTex,  sizeof(pTex),  "%s/hand_skin.tex", assetDir);
 
     if (!LoadHandSkin(0, pSL, logFn)) LoadHandBin(0, pBL, logFn);
     if (!LoadHandSkin(1, pSR, logFn)) LoadHandBin(1, pBR, logFn);
-    if (!LoadDDS(pDDS, logFn))        LoadHandTex(pTex, logFn);
+    if (!LoadDDS(pDDSL, g_tex[0], logFn)) LoadHandTex(pTex, g_tex[0], logFn);
+    if (std::strcmp(kTexDDSL[f], kTexDDSR[f]) == 0) {
+        g_tex[1] = g_tex[0];
+    } else if (!LoadDDS(pDDSR, g_tex[1], logFn)) {
+        g_tex[1] = g_tex[0];
+    }
 
     g_loadedFamily = f;
     if (logFn) {
-        logFn("VR hands: active family=%s (L=%d[%s] R=%d[%s] tex=%u cal=%d)",
+        logFn("VR hands: active family=%s (L=%d[%s] R=%d[%s] tex=%u,%u cal=%d)",
               kFamName[f],
               g_meshVerts[0], g_skin[0].valid ? "skin" : "bin",
               g_meshVerts[1], g_skin[1].valid ? "skin" : "bin",
-              g_tex, g_cal.loaded ? 1 : 0);
+              g_tex[0], g_tex[1], g_cal.loaded ? 1 : 0);
     }
 }
 
@@ -893,10 +909,10 @@ void Draw(const float* viewRowMajor, const float* projRowMajor,
     glDisable(GL_BLEND);
 
     p_UseProgram(g_prog);
-    if (g_tex != 0) {
+    const bool anyTex = (g_tex[0] != 0 || g_tex[1] != 0);
+    if (anyTex) {
         p_ActiveTexture(GL_TEXTURE0_);
         glGetIntegerv(GL_TEXTURE_BINDING_2D, &prevTex);
-        glBindTexture(GL_TEXTURE_2D, g_tex);
         p_Uniform1i(g_locTex, 0);
     }
 
@@ -964,7 +980,11 @@ void Draw(const float* viewRowMajor, const float* projRowMajor,
                 p_Uniform1i(g_locSkinned, 0);
             }
 
-            p_Uniform1i(g_locHasTex, g_tex != 0 ? 1 : 0);
+            if (g_tex[h] != 0) {
+                p_ActiveTexture(GL_TEXTURE0_);
+                glBindTexture(GL_TEXTURE_2D, g_tex[h]);
+            }
+            p_Uniform1i(g_locHasTex, g_tex[h] != 0 ? 1 : 0);
             p_Uniform4f(g_locCol, 0.78f, 0.65f, 0.56f, 1.0f);
             p_BindVertexArray(g_meshVao[h]);
             glDrawArrays(GL_TRIANGLES, 0, g_meshVerts[h]);
@@ -1029,7 +1049,7 @@ void Draw(const float* viewRowMajor, const float* projRowMajor,
         }
     }
 
-    if (g_tex != 0) {
+    if (anyTex) {
         p_ActiveTexture(GL_TEXTURE0_);
         glBindTexture(GL_TEXTURE_2D, (GLuint)prevTex);
     }

@@ -169,6 +169,7 @@ static void*   g_lastCameraLogged = nullptr;
 static float g_menuQuadDist = 1.85f;
 static bool  g_menuOverlayEnabled = true;
 static bool  g_menuRuntimeActivated = false;
+static bool  g_handFamilyRefreshPending = false;
 static bool  g_inMenuStartupPublish = false;
 static int   g_hideEffectMask = 0; // bit0=VideoDist, bit1=ChromAb, bit2=ImageTrail
 
@@ -801,6 +802,7 @@ static void d_LoadResDirs(void* resources, const void* fileStr, bool addMain, bo
         "script/helpers/helper_native_gamepad.hps",
         "script/helpers/helper_imgui.hps",
         "script/modules/MenuHandler.hps",
+        "script/modules/PlayerHandsHandler.hps",
         "graphics/soma_vr/welcome_body.png",
     };
     int added = 0;
@@ -939,10 +941,15 @@ static bool d_RunGlobalFunc(void* script, const void* objStr, const void* clsStr
                 return true;
             }
             if (std::strcmp(obj, "VRHAND") == 0 && fn[0]) {
-                if      (fn[0] == 'H') vrhands::SetHandFamily(vrhands::HandFamily::Human);
-                else if (fn[0] == 'D') vrhands::SetHandFamily(vrhands::HandFamily::Diving);
-                else if (fn[0] == 'S') vrhands::SetHandFamily(vrhands::HandFamily::DeepSea);
-                else if (fn[0] == 'M') vrhands::SetHandFamily(vrhands::HandFamily::DeepSeaMutilated);
+                static char s_lastHandTok = 0;
+                if (fn[0] != s_lastHandTok) {
+                    s_lastHandTok = fn[0];
+                    if      (fn[0] == 'H') vrhands::SetHandFamily(vrhands::HandFamily::Human);
+                    else if (fn[0] == 'D') vrhands::SetHandFamily(vrhands::HandFamily::Diving);
+                    else if (fn[0] == 'S') vrhands::SetHandFamily(vrhands::HandFamily::DeepSea);
+                    else if (fn[0] == 'M') vrhands::SetHandFamily(vrhands::HandFamily::DeepSeaMutilated);
+                    Log("VRHAND token '%c' -> story hand family updated", fn[0]);
+                }
                 return true;
             }
             if (std::strcmp(obj, "VRSCENE") == 0 && fn[0]) {
@@ -993,7 +1000,8 @@ static bool d_RunGlobalFunc(void* script, const void* objStr, const void* clsStr
                 return true;
             }
             if (std::strcmp(obj, "VRBIND") == 0 || std::strcmp(obj, "VREYES") == 0 ||
-                std::strcmp(obj, "VRDEATH") == 0 || std::strcmp(obj, "VROUTLINE") == 0) {
+                std::strcmp(obj, "VRDEATH") == 0 || std::strcmp(obj, "VROUTLINE") == 0 ||
+                std::strcmp(obj, "VRMESH") == 0 || std::strcmp(obj, "VRREMOTE") == 0) {
                 return false;
             }
             if (std::strcmp(obj, "VRINPUT") == 0) {
@@ -1228,6 +1236,7 @@ static void SetGameplayMode(bool rel, const char* reason, bool resetOrigin) {
         } else if (resetOrigin) {
             g_xrOriginSet = false; // re-latch standing origin when entering gameplay
             g_baseYawInit = false;
+            g_handFamilyRefreshPending = true;
         }
     } else if (!rel) {
         // Re-anchor in front of head if another menu transition fires while in menu mode
@@ -2521,6 +2530,21 @@ void SDL_GL_SwapWindow(SDL_Window* window) {
                 g_menuRuntimeActivated = true;
                 Log("MenuHandler::HPL3VR_RuntimeActiveOn() -> OK (in-game VR Settings active, frame=%llu)",
                     (unsigned long long)n);
+            }
+        }
+
+        // PlayerHandsHandler msHandModel sync (matching source/s26n.c H57.55bl):
+        // query on gameplay entry and periodically (every ~60 stereo frames, no-op when unchanged)
+        // so late post-load save deserialization and map transitions always swap suit hands immediately.
+        if (g_gameplayMode.load() && g_menuRuntimeActivated && g_xr.Ready() && p_StaticRunGlobal) {
+            uint64_t sf = g_stereoFrames.load();
+            if (g_handFamilyRefreshPending || (sf > 0 && (sf % 60) == 0)) {
+                CowStringBuf<char, 32> sObj("PlayerHandsHandler");
+                CowStringBuf<char, 32> sCls("cScrPlayerHandsHandler");
+                CowStringBuf<char, 40> sFn("HPL3VR_PublishHandFamilyBootstrap");
+                if (p_StaticRunGlobal(sObj.stdStrPtr(), sCls.stdStrPtr(), sFn.stdStrPtr())) {
+                    g_handFamilyRefreshPending = false;
+                }
             }
         }
 
