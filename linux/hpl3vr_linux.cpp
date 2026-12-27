@@ -161,6 +161,7 @@ static int   g_iRenderDepth = 0;
 
 // Menu vs Gameplay mode + floating head-tracked menu quad
 static std::atomic<bool> g_gameplayMode{false};
+static bool    g_pausedInGame = false;
 static bool    g_menuQuadAnchored = false;
 static XrPosef g_menuQuadPose{ {0, 0, 0, 1}, {0, 0, -1.8f} };
 static bool    g_rendered3DThisFrame = false;
@@ -452,6 +453,9 @@ using PFN_GetClosestEntity = bool (*)(const float* avStart, const float* avDir,
 using PFN_MapHelperClosest = bool (*)(void* mapHelper, const float* avStart, const float* avDir,
                                       float afMaxDist, int alInteractType, bool abCheckLOS,
                                       float* outDist, void** outBody, void** outEntity);
+using PFN_EntCanInteract    = bool (*)(void* ent, int interactType, void* body);
+using PFN_EntInteractDis    = bool (*)(void* ent);
+using PFN_SetGamePaused     = void (*)(bool paused);
 using PFN_PlayerChangeState = void (*)(void* player, int state);
 using PFN_GetLocalGuiPos    = bool (*)(void* self, HplVec3 avStart, HplVec3 avEnd, float* avOut);
 using PFN_ImGuiEnd          = void (*)(void* self);
@@ -485,6 +489,9 @@ static PFN_CameraFloat       o_CamAddYaw         = nullptr;
 static PFN_CameraFloat       o_CamSetYaw         = nullptr;
 static PFN_GetClosestEntity  o_GetClosestEntity  = nullptr;
 static PFN_MapHelperClosest  p_MapHelperClosest  = nullptr;
+static PFN_EntCanInteract    p_EntCanInteract    = nullptr;
+static PFN_EntInteractDis    p_EntInteractDis    = nullptr;
+static PFN_SetGamePaused     o_SetGamePaused     = nullptr;
 static PFN_PlayerChangeState o_PlayerChangeState = nullptr;
 static PFN_GetLocalGuiPos    o_GetLocalGuiPos    = nullptr;
 static PFN_ImGuiEnd          o_ImGuiEnd          = nullptr;
@@ -839,6 +846,8 @@ static void d_SetCameraPosAdd(void* player, int type, const float* pos) {
 extern "C" int S26AudioStatus(void);
 static int g_audioMode = 2; // 0=off, 1=HMD listener, 2=HMD listener + Steam Audio HRTF
 
+static void SetGameplayMode(bool rel, const char* reason, bool resetOrigin);
+
 static bool d_RunGlobalFunc(void* script, const void* objStr, const void* clsStr, const void* fnStr) {
     if (objStr) {
         // GCC 4.8 COW std::string stores char* _M_p directly at offset 0.
@@ -940,8 +949,29 @@ static bool d_RunGlobalFunc(void* script, const void* objStr, const void* clsStr
                 return true;
             }
             if (std::strcmp(obj, "VRUI") == 0 && fn[0]) {
-                if (fn[0] == 'M' || fn[0] == 'L') g_gameplayMode.store(false);
-                else if (fn[0] == 'G')            g_gameplayMode.store(true);
+                if (fn[0] == 'M' || fn[0] == 'L') {
+                    g_pausedInGame = false;
+                    SetGameplayMode(false, "VRUI", false);
+                } else if (fn[0] == 'G') {
+                    g_pausedInGame = false;
+                    SetGameplayMode(true, "VRUI", true);
+                }
+                return true;
+            }
+            if (std::strcmp(obj, "VRLIFE") == 0 && fn[0]) {
+                if (fn[0] == 'P') {
+                    if (g_gameplayMode.load()) g_pausedInGame = true;
+                    SetGameplayMode(false, "VRLIFE:Pause", false);
+                } else if (fn[0] == 'R') {
+                    g_pausedInGame = false;
+                    SetGameplayMode(true, "VRLIFE:Resume", false);
+                } else if (fn[0] == 'T' || fn[0] == 'L' || fn[0] == 'N') {
+                    g_pausedInGame = false;
+                    SetGameplayMode(false, "VRLIFE:MenuOrLoad", false);
+                } else if (fn[0] == 'G') {
+                    g_pausedInGame = false;
+                    SetGameplayMode(true, "VRLIFE:Gameplay", true);
+                }
                 return true;
             }
             if (std::strcmp(obj, "VRSIMRATE") == 0) {
@@ -957,7 +987,7 @@ static bool d_RunGlobalFunc(void* script, const void* objStr, const void* clsStr
                 }
                 return g_simRate120Active;
             }
-            if (std::strcmp(obj, "VRMODE") == 0 || std::strcmp(obj, "VRLIFE") == 0 ||
+            if (std::strcmp(obj, "VRMODE") == 0 ||
                 std::strcmp(obj, "VRMENUC") == 0 || std::strcmp(obj, "VRCFG") == 0) {
                 return true;
             }
@@ -996,49 +1026,77 @@ static bool d_GetClosestEntity(const float* avStart, const float* avDir,
             float dy = avStart[1] - camBase[1];
             float dz = avStart[2] - camBase[2];
             if (dx * dx + dy * dy + dz * dz < 0.75f * 0.75f) {
+                auto isInteractable = [alInteractType](void* ent, void* body) -> bool {
+                    if (!ent) return false;
+                    if (p_EntInteractDis && p_EntInteractDis(ent)) return false;
+                    if (p_EntCanInteract && !p_EntCanInteract(ent, alInteractType, body)) return false;
+                    return true;
+                };
+
                 // cGlobalScriptFuncs::GetClosestEntity calls apOut->Scriptable_Release() on exit,
                 // so o_GetClosestEntity MUST be invoked at most once per call. Use cLuxMapHelper's
-                // raw-pointer overload for the short proximity-touch probe first.
+                // raw-pointer overload for the short proximity-touch probe first, and only take
+                // directTouch when the touched entity is actually interactable (never let static
+                // desks/consoles shadow nearby buttons like CommRoomButton).
                 bool directTouch = false;
                 float touchStart[3] = {};
                 if (palmValid && p_MapHelperClosest && p_gpBase && *p_gpBase) {
                     void* mapHelper = *(void**)((uint8_t*)(*p_gpBase) + 0xa0);
                     if (mapHelper) {
-                        touchStart[0] = palm[0] - dir[0] * 0.04f;
-                        touchStart[1] = palm[1] - dir[1] * 0.04f;
-                        touchStart[2] = palm[2] - dir[2] * 0.04f;
+                        // Start 10cm behind the palm so poking flush console buttons hits the front face.
+                        constexpr float kTouchBack = 0.10f;
+                        touchStart[0] = palm[0] - dir[0] * kTouchBack;
+                        touchStart[1] = palm[1] - dir[1] * kTouchBack;
+                        touchStart[2] = palm[2] - dir[2] * kTouchBack;
                         float tDist = 0.0f;
                         void* tBody = nullptr;
                         void* tEnt  = nullptr;
-                        if (p_MapHelperClosest(mapHelper, touchStart, dir, std::min(afMaxDist, 0.18f),
-                                               alInteractType, abCheckLOS, &tDist, &tBody, &tEnt)) {
+                        if (p_MapHelperClosest(mapHelper, touchStart, dir, std::min(afMaxDist + kTouchBack, 0.28f),
+                                               alInteractType, abCheckLOS, &tDist, &tBody, &tEnt) &&
+                            isInteractable(tEnt, tBody)) {
                             directTouch = true;
                         }
                     }
                 }
 
-                const float* useStart = directTouch ? touchStart : origin;
-                const float  useMax   = directTouch ? std::min(afMaxDist, 0.18f) : afMaxDist;
+                // Back up the laser ray origin by 5cm along -dir so holding the controller tip
+                // flush against a recessed/desk button never starts inside its physics box.
+                constexpr float kLaserBack = 0.05f;
+                float laserStart[3] = {
+                    origin[0] - dir[0] * kLaserBack,
+                    origin[1] - dir[1] * kLaserBack,
+                    origin[2] - dir[2] * kLaserBack
+                };
+                const float* useStart = directTouch ? touchStart : laserStart;
+                const float  useBack  = directTouch ? 0.10f : kLaserBack;
+                const float  useMax   = directTouch ? std::min(afMaxDist + useBack, 0.28f)
+                                                    : (afMaxDist + kLaserBack);
                 bool hit = o_GetClosestEntity(useStart, dir, useMax, alInteractType, abCheckLOS, apOut);
 
+                bool interactableHit = false;
                 float hitDist = std::min(afMaxDist, 1.5f);
                 if (hit) {
-                    float d = *(const float*)((const uint8_t*)apOut + 0x10);
+                    float* pDist = (float*)((uint8_t*)apOut + 0x10);
+                    float d = *pDist - useBack;
+                    if (d < 0.01f) d = 0.01f;
+                    *pDist = d;
                     if (std::isfinite(d) && d > 0.01f && d <= afMaxDist) hitDist = d;
-                    void* ent = *(void**)((uint8_t*)apOut + 0x20);
+                    void* body = *(void**)((uint8_t*)apOut + 0x18);
+                    void* ent  = *(void**)((uint8_t*)apOut + 0x20);
+                    interactableHit = isInteractable(ent, body);
                     const char* ename = ent ? *(const char* const*)((const uint8_t*)ent + 0xb0) : nullptr;
-                    vrphys::NoteFocusedEntityName(ename);
+                    vrphys::NoteFocusedEntityName(interactableHit ? ename : nullptr);
                 } else {
                     directTouch = false;
                     vrphys::NoteFocusedEntityName(nullptr);
                 }
                 {
                     std::lock_guard<std::mutex> lk(g_aimMutex);
-                    g_aimHasTarget   = hit;
-                    g_aimDirectTouch = directTouch;
+                    g_aimHasTarget   = interactableHit;
+                    g_aimDirectTouch = directTouch && interactableHit;
                     g_aimHitDist     = hitDist;
                 }
-                if (g_handAimLogs < 4 && hit) {
+                if (g_handAimLogs < 4 && interactableHit) {
                     ++g_handAimLogs;
                     Log("Hand %s hit interactable at dist=%.2fm (max=%.2fm)",
                         directTouch ? "touch" : "aim", hitDist, afMaxDist);
@@ -1134,42 +1192,63 @@ static void AnchorMenuQuadInFrontOfHead() {
     const float hy = 0.5f * (v0.pose.position.y + v1.pose.position.y);
     const float hz = 0.5f * (v0.pose.position.z + v1.pose.position.z);
 
-    // Extract head yaw only so the menu panel always stands upright and level.
-    const float qx = v0.pose.orientation.x;
-    const float qy = v0.pose.orientation.y;
-    const float qz = v0.pose.orientation.z;
-    const float qw = v0.pose.orientation.w;
-    const float yaw = std::atan2(2.0f * (qw * qy + qx * qz), 1.0f - 2.0f * (qy * qy + qx * qx));
-
-    // Forward vector in LOCAL space for yaw around +Y (looking down -Z when yaw=0).
-    const float fx = -std::sin(yaw);
-    const float fz = -std::cos(yaw);
+    // Match source/s26n.c:7191-7203: rotate local forward (0,0,-1) by HMD orientation
+    // and project onto the horizontal XZ plane so pitch/roll never twist or tilt the quad.
+    float qx = v0.pose.orientation.x, qy = v0.pose.orientation.y;
+    float qz = v0.pose.orientation.z, qw = v0.pose.orientation.w;
+    float qn = std::sqrt(qx*qx + qy*qy + qz*qz + qw*qw);
+    if (qn > 1e-6f) { qx /= qn; qy /= qn; qz /= qn; qw /= qn; }
+    // q * (0, 0, -1) * q^-1
+    float fx = -2.0f * (qx*qz + qw*qy);
+    float fz = -(1.0f - 2.0f * (qx*qx + qy*qy));
+    float fm = std::sqrt(fx*fx + fz*fz);
+    if (fm > 1e-4f) { fx /= fm; fz /= fm; } else { fx = 0.0f; fz = -1.0f; }
+    const float yaw = std::atan2(-fx, -fz);
     const float dist = g_menuQuadDist;
 
     g_menuQuadPose.position = { hx + fx * dist, hy, hz + fz * dist };
     g_menuQuadPose.orientation = { 0.0f, std::sin(yaw * 0.5f), 0.0f, std::cos(yaw * 0.5f) };
     g_menuQuadAnchored = true;
-    Log("Menu quad anchored at (%.2f, %.2f, %.2f) yaw=%.1f deg",
+    Log("Menu quad anchored at (%.2f, %.2f, %.2f) yaw=%.1f deg (paused=%d)",
         g_menuQuadPose.position.x, g_menuQuadPose.position.y, g_menuQuadPose.position.z,
-        yaw * 57.2958f);
+        yaw * 57.2958f, g_pausedInGame ? 1 : 0);
 }
 
-static void d_SetRelMouse(void* self, bool rel) {
+static void SetGameplayMode(bool rel, const char* reason, bool resetOrigin) {
     bool prev = g_gameplayMode.exchange(rel);
     if (prev != rel) {
-        Log("Mode transition: cLuxInputHandler::SetRelativeMouseMode(%d) -> %s",
-            rel ? 1 : 0, rel ? "STEREO GAMEPLAY VR" : "HEAD-TRACKED MENU QUAD");
+        Log("Mode transition: %s(%d) -> %s",
+            reason, rel ? 1 : 0, rel ? "STEREO GAMEPLAY VR" : "HEAD-TRACKED MENU QUAD");
         vrphys::SetEnabled(rel);
         if (!rel) {
             g_menuQuadAnchored = false;
             std::lock_guard<std::mutex> lk(g_aimMutex);
             g_handAimValid = false;
-        } else {
+        } else if (resetOrigin) {
             g_xrOriginSet = false; // re-latch standing origin when entering gameplay
             g_baseYawInit = false;
         }
+    } else if (!rel) {
+        // Re-anchor in front of head if another menu transition fires while in menu mode
+        g_menuQuadAnchored = false;
     }
+}
+
+static void d_SetRelMouse(void* self, bool rel) {
+    if (!rel) g_pausedInGame = false;
+    SetGameplayMode(rel, "cLuxInputHandler::SetRelativeMouseMode", true);
     if (o_SetRelMouse) o_SetRelMouse(self, rel);
+}
+
+static void d_SetGamePaused(bool paused) {
+    if (paused) {
+        if (g_gameplayMode.load()) g_pausedInGame = true;
+        SetGameplayMode(false, "cGlobalScriptFuncs::SetGamePaused", false);
+    } else if (g_pausedInGame) {
+        g_pausedInGame = false;
+        SetGameplayMode(true, "cGlobalScriptFuncs::SetGamePaused", false);
+    }
+    if (o_SetGamePaused) o_SetGamePaused(paused);
 }
 
 static bool d_GetWindowFocus(void* self) {
@@ -1716,6 +1795,8 @@ static void InstallEngineHooks() {
             (void*)d_GetWindowFocus, (void**)&o_GetWindowFocus);
     install("_ZN16cLuxInputHandler20SetRelativeMouseModeEb",
             (void*)d_SetRelMouse, (void**)&o_SetRelMouse);
+    install("_ZN18cGlobalScriptFuncs13SetGamePausedEb",
+            (void*)d_SetGamePaused, (void**)&o_SetGamePaused);
     install("_ZN3hpl7cCamera6AddYawEf",
             (void*)d_CamAddYaw, (void**)&o_CamAddYaw);
     install("_ZN3hpl7cCamera6SetYawEf",
@@ -1727,6 +1808,10 @@ static void InstallEngineHooks() {
     p_MapHelperClosest = (PFN_MapHelperClosest)dlsym(
         RTLD_DEFAULT,
         "_ZN13cLuxMapHelper16GetClosestEntityERKN3hpl8cVector3IfEES4_fibPfPPNS0_12iPhysicsBodyEPP10iLuxEntity");
+    p_EntCanInteract = (PFN_EntCanInteract)dlsym(
+        RTLD_DEFAULT, "_ZN10iLuxEntity11CanInteractEiPN3hpl12iPhysicsBodyE");
+    p_EntInteractDis = (PFN_EntInteractDis)dlsym(
+        RTLD_DEFAULT, "_ZN10iLuxEntity22GetInteractionDisabledEv");
     install("_ZN18cGlobalScriptFuncs16GetClosestEntityERKN3hpl8cVector3IfEES4_fibP21cLuxClosestEntityData",
             (void*)d_GetClosestEntity, (void**)&o_GetClosestEntity);
     install("_ZN10cLuxPlayer11ChangeStateEi",
@@ -1902,26 +1987,77 @@ static void UpdateControllerInput() {
         syncKey(g_ctrlPrev.left,  false, SDL_SCANCODE_LEFT,  SDLK_LEFT);
         syncKey(g_ctrlPrev.right, false, SDL_SCANCODE_RIGHT, SDLK_RIGHT);
 
-        // Move menu cursor with either thumbstick.
+        // Move menu cursor with right-hand ray intersection on the floating quad (matching
+        // source/s26n.c:7373-7378), with thumbstick movement always available as fallback.
         if (!g_menuCursorInit && g_fullW > 0 && g_fullH > 0) {
             g_menuCursorX = g_fullW * 0.5f;
             g_menuCursorY = g_fullH * 0.5f;
             g_menuCursorInit = true;
         }
-        float sx = (std::fabs(in.turnX) > std::fabs(in.moveX)) ? in.turnX : in.moveX;
-        float sy = (std::fabs(in.turnY) > std::fabs(in.moveY)) ? in.turnY : in.moveY;
-        if (std::fabs(sx) < 0.15f) sx = 0.0f;
-        if (std::fabs(sy) < 0.15f) sy = 0.0f;
-        if ((sx != 0.0f || sy != 0.0f) && g_fullW > 0 && g_fullH > 0) {
-            float speed = (float)g_fullH * 0.015f;
-            float nx = std::max(0.0f, std::min((float)(g_fullW - 1), g_menuCursorX + sx * speed));
-            float ny = std::max(0.0f, std::min((float)(g_fullH - 1), g_menuCursorY - sy * speed));
-            int dx = (int)std::lround(nx - g_menuCursorX);
-            int dy = (int)std::lround(ny - g_menuCursorY);
-            g_menuCursorX = nx;
-            g_menuCursorY = ny;
-            if (dx != 0 || dy != 0) {
-                QueueMouseMotion((int)g_menuCursorX, (int)g_menuCursorY, dx, dy);
+        bool rayMenuHit = false;
+        if (g_menuQuadAnchored && (in.aimValid[1] || in.handValid[1]) && g_fullW > 0 && g_fullH > 0) {
+            const XrPosef& ap = in.aimValid[1] ? in.aimPose[1] : in.handPose[1];
+            auto qRot = [](const XrQuaternionf& q, float vx, float vy, float vz, float out[3]) {
+                float tx = 2.0f * (q.y * vz - q.z * vy);
+                float ty = 2.0f * (q.z * vx - q.x * vz);
+                float tz = 2.0f * (q.x * vy - q.y * vx);
+                out[0] = vx + q.w * tx + (q.y * tz - q.z * ty);
+                out[1] = vy + q.w * ty + (q.z * tx - q.x * tz);
+                out[2] = vz + q.w * tz + (q.x * ty - q.y * tx);
+            };
+            float d[3];
+            qRot(ap.orientation, 0.0f, 0.0f, -1.0f, d);
+            XrQuaternionf qi = {
+                -g_menuQuadPose.orientation.x, -g_menuQuadPose.orientation.y,
+                -g_menuQuadPose.orientation.z,  g_menuQuadPose.orientation.w
+            };
+            float rel[3] = {
+                ap.position.x - g_menuQuadPose.position.x,
+                ap.position.y - g_menuQuadPose.position.y,
+                ap.position.z - g_menuQuadPose.position.z
+            };
+            float ro[3], rd[3];
+            qRot(qi, rel[0], rel[1], rel[2], ro);
+            qRot(qi, d[0], d[1], d[2], rd);
+            if (std::fabs(rd[2]) > 1e-5f) {
+                float t = -ro[2] / rd[2];
+                if (t > 0.0f) {
+                    const float aspect = (float)g_fullW / (float)g_fullH;
+                    const float quadW = 2.0f;
+                    const float quadH = quadW / aspect;
+                    float u = (ro[0] + rd[0] * t) / quadW + 0.5f;
+                    float v = 0.5f - (ro[1] + rd[1] * t) / quadH;
+                    if (u >= 0.0f && u <= 1.0f && v >= 0.0f && v <= 1.0f) {
+                        rayMenuHit = true;
+                        float nx = u * (float)(g_fullW - 1);
+                        float ny = v * (float)(g_fullH - 1);
+                        int dx = (int)std::lround(nx - g_menuCursorX);
+                        int dy = (int)std::lround(ny - g_menuCursorY);
+                        g_menuCursorX = nx;
+                        g_menuCursorY = ny;
+                        if (dx != 0 || dy != 0) {
+                            QueueMouseMotion((int)g_menuCursorX, (int)g_menuCursorY, dx, dy);
+                        }
+                    }
+                }
+            }
+        }
+        if (!rayMenuHit) {
+            float sx = (std::fabs(in.turnX) > std::fabs(in.moveX)) ? in.turnX : in.moveX;
+            float sy = (std::fabs(in.turnY) > std::fabs(in.moveY)) ? in.turnY : in.moveY;
+            if (std::fabs(sx) < 0.15f) sx = 0.0f;
+            if (std::fabs(sy) < 0.15f) sy = 0.0f;
+            if ((sx != 0.0f || sy != 0.0f) && g_fullW > 0 && g_fullH > 0) {
+                float speed = (float)g_fullH * 0.015f;
+                float nx = std::max(0.0f, std::min((float)(g_fullW - 1), g_menuCursorX + sx * speed));
+                float ny = std::max(0.0f, std::min((float)(g_fullH - 1), g_menuCursorY - sy * speed));
+                int dx = (int)std::lround(nx - g_menuCursorX);
+                int dy = (int)std::lround(ny - g_menuCursorY);
+                g_menuCursorX = nx;
+                g_menuCursorY = ny;
+                if (dx != 0 || dy != 0) {
+                    QueueMouseMotion((int)g_menuCursorX, (int)g_menuCursorY, dx, dy);
+                }
             }
         }
 
@@ -2484,14 +2620,16 @@ void SDL_GL_SwapWindow(SDL_Window* window) {
                 if (g_cfg.desktopMirror) CompositeMirror();
             } else {
                 // Head-tracked 16:9 floating quad for intro screens, main menu, pause menu.
+                // Always read FBO 0 (the final composited swapbuffer) so 2D pause/main ImGui
+                // drawn on top of the 3D background is always visible on the quad.
                 if (!g_menuQuadAnchored) AnchorMenuQuadInFrontOfHead();
                 const float aspect = (g_fullW > 0 && g_fullH > 0) ? (float)g_fullW / (float)g_fullH : (16.0f / 9.0f);
                 const float quadW = 2.0f;
                 const float quadH = quadW / aspect;
-                if ((g_capturedMask & 1) && g_eyeFbo[0]) {
-                    g_xr.SubmitQuad(g_eyeFbo[0], g_eyeW, g_eyeH, g_menuQuadPose, quadW, quadH);
-                } else if (g_fullW > 0 && g_fullH > 0) {
+                if (g_fullW > 0 && g_fullH > 0) {
                     g_xr.SubmitQuad(0, g_fullW, g_fullH, g_menuQuadPose, quadW, quadH);
+                } else if ((g_capturedMask & 1) && g_eyeFbo[0]) {
+                    g_xr.SubmitQuad(g_eyeFbo[0], g_eyeW, g_eyeH, g_menuQuadPose, quadW, quadH);
                 }
             }
         }
