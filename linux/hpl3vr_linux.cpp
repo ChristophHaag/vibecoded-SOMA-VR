@@ -2,6 +2,7 @@
 #include "vr_comfort.h"
 #include "vr_hands.h"
 #include "vr_physics.h"
+#include "vr_smaa.h"
 #include "xr_session.h"
 
 #include <SDL2/SDL.h>
@@ -358,6 +359,10 @@ static void CaptureEye(int eye, bool applyAsymCrop) {
     p_glBindFramebuffer(GL_READ_FRAMEBUFFER_, (GLuint)prevRead);
     p_glBindFramebuffer(GL_DRAW_FRAMEBUFFER_, (GLuint)prevDraw);
 
+    if (applyAsymCrop && g_cfg.smaa && g_gameplayMode.load()) {
+        vrsmaa::Process(g_eyeTex[eye], g_eyeFbo[eye], g_eyeW, g_eyeH, Log);
+    }
+
     g_capturedMask |= (1 << eye);
 }
 
@@ -419,6 +424,8 @@ using PFN_MapCreateEntity   = void (*)(void* map, const void* nameStr, const voi
                                        const float* mtx, const float* scale);
 using PFN_SetCameraPosAdd   = void (*)(void* player, int type, const float* pos);
 using PFN_RunGlobalFunc     = bool (*)(const void* objStr, const void* clsStr, const void* fnStr);
+using PFN_PostEffectActive  = void (*)(void* self, bool active);
+using PFN_PostEffectRender  = void* (*)(void* self, void* inputTex, void* tempFbo);
 using PFN_MeshIsVisible     = bool (*)(void* meshEntity);
 using PFN_GetLightLevel     = float (*)(const float* pos, void* skipLight, float radiusAdd);
 
@@ -439,6 +446,9 @@ static PFN_EntitySetMatrix   o_EntitySetMatrix   = nullptr;
 static PFN_MapCreateEntity   o_MapCreateEntity   = nullptr;
 static PFN_SetCameraPosAdd   o_SetCameraPosAdd   = nullptr;
 static PFN_RunGlobalFunc     o_RunGlobalFunc     = nullptr;
+static PFN_PostEffectActive  o_PostChromAb       = nullptr;
+static PFN_PostEffectActive  o_PostVideoDist     = nullptr;
+static PFN_PostEffectRender  o_PostImageTrail    = nullptr;
 static PFN_PlayerGetCharBody p_PlayerGetCharBody = nullptr;
 static PFN_CharBodyAddYaw    p_CharBodyAddYaw    = nullptr;
 static PFN_MeshIsVisible     p_MeshIsVisible     = nullptr;
@@ -676,6 +686,17 @@ static void d_EntitySetMatrix(void* entity, const float* mtx) {
     o_EntitySetMatrix(entity, mtx);
 }
 
+static void d_PostChromAb(void* self, bool active) {
+    o_PostChromAb(self, (g_xrOk && g_cfg.hideDistortion) ? false : active);
+}
+static void d_PostVideoDist(void* self, bool active) {
+    o_PostVideoDist(self, (g_xrOk && g_cfg.hideDistortion) ? false : active);
+}
+static void* d_PostImageTrail(void* self, void* inputTex, void* tempFbo) {
+    if (g_xrOk && g_cfg.hideDistortion) return inputTex;
+    return o_PostImageTrail(self, inputTex, tempFbo);
+}
+
 static void d_SetCameraPosAdd(void* player, int type, const float* pos) {
     // Suppress translational head-bob (eCameraAddType_Bob == 1) and screen shake
     // (eCameraAddType_Shake == 2) in VR for comfort parity with Windows.
@@ -727,7 +748,15 @@ static bool d_RunGlobalFunc(const void* objStr, const void* clsStr, const void* 
                     if (s >= 0.5f && s <= 2.0f) g_worldScale = s;
                     return true;
                 }
+                if (std::strcmp(cls, "SMAA") == 0 && fn[0]) {
+                    g_cfg.smaa = (fn[0] != '0'); return true;
+                }
                 return false;
+            }
+            if (std::strcmp(obj, "VRFX") == 0 && fn[0]) {
+                if (std::strcmp(cls, "SHAKE") == 0) g_cfg.hideShake = (fn[0] != '0');
+                else if (std::strcmp(cls, "DIST") == 0) g_cfg.hideDistortion = (fn[0] != '0');
+                return true;
             }
             if (std::strcmp(obj, "VRHAND") == 0 && fn[0]) {
                 if      (fn[0] == 'H') vrhands::SetHandFamily(vrhands::HandFamily::Human);
@@ -1517,6 +1546,12 @@ static void InstallEngineHooks() {
             (void*)d_SetCameraPosAdd, (void**)&o_SetCameraPosAdd);
     install("_ZN18cGlobalScriptFuncs13RunGlobalFuncERKSsS1_S1_",
             (void*)d_RunGlobalFunc, (void**)&o_RunGlobalFunc);
+    install("_ZN3hpl31cPostEffect_ChromaticAberration11OnSetActiveEb",
+            (void*)d_PostChromAb, (void**)&o_PostChromAb);
+    install("_ZN3hpl27cPostEffect_VideoDistortion11OnSetActiveEb",
+            (void*)d_PostVideoDist, (void**)&o_PostVideoDist);
+    install("_ZN3hpl22cPostEffect_ImageTrail12RenderEffectEPNS_8iTextureEPNS_12iFrameBufferE",
+            (void*)d_PostImageTrail, (void**)&o_PostImageTrail);
 
     p_gpBase            = (void**)dlsym(RTLD_DEFAULT, "gpBase");
     p_PlayerGetCharBody = (PFN_PlayerGetCharBody)dlsym(RTLD_DEFAULT, "_ZN10cLuxPlayer16GetCharacterBodyEv");

@@ -114,6 +114,10 @@ static void ParseIniFile(const char* path, Settings& s, void (*logFn)(const char
             s.shoulderHolster = (std::atoi(val) != 0); ++count;
         } else if (std::strcmp(p, "HideShake") == 0 || std::strcmp(p, "HideScreenShake") == 0) {
             s.hideShake = (std::atoi(val) != 0); ++count;
+        } else if (std::strcmp(p, "HideDistortion") == 0) {
+            s.hideDistortion = (std::atoi(val) != 0); ++count;
+        } else if (std::strcmp(p, "SMAA") == 0) {
+            s.smaa = (std::atoi(val) != 0); ++count;
         } else if (std::strcmp(p, "AudioMode") == 0) {
             int v = std::atoi(val);
             if (v >= 0 && v <= 2) { s.audioMode = v; ++count; }
@@ -166,6 +170,12 @@ void LoadSettings(Settings& out, void (*logFn)(const char*, ...)) {
     }
     if (const char* v = getenv("HPL3VR_HIDE_SHAKE")) {
         out.hideShake = (std::atoi(v) != 0);
+    }
+    if (const char* v = getenv("HPL3VR_HIDE_DISTORTION")) {
+        out.hideDistortion = (std::atoi(v) != 0);
+    }
+    if (const char* v = getenv("HPL3VR_SMAA")) {
+        out.smaa = (std::atoi(v) != 0);
     }
     if (const char* v = getenv("HPL3VR_AUDIO_MODE")) {
         int m = std::atoi(v); if (m >= 0 && m <= 2) out.audioMode = m;

@@ -12,6 +12,8 @@ struct Settings {
     bool  headFlashlight   = true;  // hand near temple + trigger/grip toggles flashlight
     bool  shoulderHolster  = true;  // over-shoulder reach with 7% haptic ready buzz -> Tab
     bool  hideShake        = true;  // suppress camera bob (1) & shake (2) in VR
+    bool  hideDistortion   = false; // suppress chromatic aberration / video distortion / image trail
+    bool  smaa             = true;  // SMAA 1x HIGH per-eye anti-aliasing (shared source/smaa_shader_iu.inc)
     int   audioMode        = 2;     // 0=off, 1=HMD listener, 2=binaural HRTF
     bool  handAim          = true;  // right-hand 3D laser aiming
     float terminalPullback = 0.32f; // m
