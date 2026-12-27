@@ -165,6 +165,42 @@ static bool    g_menuQuadAnchored = false;
 static XrPosef g_menuQuadPose{ {0, 0, 0, 1}, {0, 0, -1.8f} };
 static bool    g_rendered3DThisFrame = false;
 static void*   g_lastCameraLogged = nullptr;
+static float g_menuQuadDist = 1.85f;
+static bool  g_menuOverlayEnabled = true;
+static bool  g_menuRuntimeActivated = false;
+static bool  g_inMenuStartupPublish = false;
+static int   g_hideEffectMask = 0; // bit0=VideoDist, bit1=ChromAb, bit2=ImageTrail
+
+// GCC 4.8 libstdc++ COW std::basic_string<CharT> stack helper (24-byte header before data).
+// Positive refcount (1000) prevents SOMA from freeing our stack buffer if it copies & releases.
+template <typename CharT, size_t N>
+struct CowStringBuf {
+    struct alignas(8) Rep {
+        size_t  len;
+        size_t  cap;
+        int32_t refcount;
+        int32_t pad;
+        CharT   data[N];
+    } rep;
+    CharT* ptr;
+
+    explicit CowStringBuf(const char* s) {
+        size_t len = 0;
+        if (s) {
+            while (s[len] && len + 1 < N) {
+                rep.data[len] = (CharT)(unsigned char)s[len];
+                ++len;
+            }
+        }
+        rep.data[len] = (CharT)0;
+        rep.len = len;
+        rep.cap = len;
+        rep.refcount = 1000;
+        rep.pad = 0;
+        ptr = rep.data;
+    }
+    const void* stdStrPtr() const { return &ptr; }
+};
 
 // Synthetic SDL2 input queue driven by OpenXR controllers
 static std::mutex g_sdlEventMutex;
@@ -429,6 +465,9 @@ using PFN_PostEffectRender  = void* (*)(void* self, void* inputTex, void* tempFb
 using PFN_CreateLogicTimer  = void* (*)(void* system, unsigned int rate);
 using PFN_NewtonSetLinDamp  = void (*)(const void* body, float damp);
 using PFN_NewtonSetAngDamp  = void (*)(const void* body, const float* damp);
+using PFN_LoadResDirs       = void (*)(void* resources, const void* fileStr, bool addMain, bool useCache);
+using PFN_GetFileSearcher   = void* (*)(void* resources);
+using PFN_FileSearcherAdd   = void (*)(void* fileSearcher, const void* wpathStr, bool addToCache, bool replace);
 using PFN_MeshIsVisible     = bool (*)(void* meshEntity);
 using PFN_GetLightLevel     = float (*)(const float* pos, void* skipLight, float radiusAdd);
 
@@ -455,6 +494,9 @@ static PFN_PostEffectRender  o_PostImageTrail    = nullptr;
 static PFN_CreateLogicTimer  o_CreateLogicTimer  = nullptr;
 static PFN_NewtonSetLinDamp  o_NewtonSetLinDamp  = nullptr;
 static PFN_NewtonSetAngDamp  o_NewtonSetAngDamp  = nullptr;
+static PFN_LoadResDirs       o_LoadResDirs       = nullptr;
+static PFN_GetFileSearcher   p_GetFileSearcher   = nullptr;
+static PFN_FileSearcherAdd   p_FileSearcherAdd   = nullptr;
 static bool                  g_simRate120Active  = false;
 static uint32_t              g_logicTimerCount   = 0;
 static PFN_PlayerGetCharBody p_PlayerGetCharBody = nullptr;
@@ -730,14 +772,49 @@ static void d_NewtonSetAngDamp(const void* body, const float* damp) {
     o_NewtonSetAngDamp(body, damp);
 }
 
+static void d_LoadResDirs(void* resources, const void* fileStr, bool addMain, bool useCache) {
+    o_LoadResDirs(resources, fileStr, addMain, useCache);
+    if (!g_menuOverlayEnabled || !resources || !p_GetFileSearcher || !p_FileSearcherAdd) return;
+    void* fs = p_GetFileSearcher(resources);
+    if (!fs) return;
+    const char* assetDir = getenv("HPL3VR_ASSETS_DIR");
+    if (!assetDir || !assetDir[0]) return;
+
+    // Non-destructively overlay SOMA-VR's in-game VR Settings menu + welcome graphic
+    // in memory via cFileSearcher::AddFile(..., abReplace=true) without touching SOMA's install dir.
+    static const char* kOverlayFiles[] = {
+        "script/helpers/helper_native_gamepad.hps",
+        "script/helpers/helper_imgui.hps",
+        "script/modules/MenuHandler.hps",
+        "graphics/soma_vr/welcome_body.png",
+    };
+    int added = 0;
+    for (const char* rel : kOverlayFiles) {
+        char full[1024];
+        std::snprintf(full, sizeof(full), "%s/%s", assetDir, rel);
+        FILE* f = fopen(full, "rb");
+        if (!f) continue;
+        fclose(f);
+        CowStringBuf<wchar_t, 1024> ws(full);
+        p_FileSearcherAdd(fs, ws.stdStrPtr(), false, true);
+        ++added;
+    }
+    if (added > 0) {
+        Log("Mounted %d non-destructive runtime overlay files from %s", added, assetDir);
+    }
+}
+
 static void d_PostChromAb(void* self, bool active) {
-    o_PostChromAb(self, (g_xrOk && g_cfg.hideDistortion) ? false : active);
+    bool hide = g_cfg.hideDistortion || ((g_hideEffectMask & 2) != 0);
+    o_PostChromAb(self, (g_xrOk && hide) ? false : active);
 }
 static void d_PostVideoDist(void* self, bool active) {
-    o_PostVideoDist(self, (g_xrOk && g_cfg.hideDistortion) ? false : active);
+    bool hide = g_cfg.hideDistortion || ((g_hideEffectMask & 1) != 0);
+    o_PostVideoDist(self, (g_xrOk && hide) ? false : active);
 }
 static void* d_PostImageTrail(void* self, void* inputTex, void* tempFbo) {
-    if (g_xrOk && g_cfg.hideDistortion) return inputTex;
+    bool hide = g_cfg.hideDistortion || ((g_hideEffectMask & 4) != 0);
+    if (g_xrOk && hide) return inputTex;
     return o_PostImageTrail(self, inputTex, tempFbo);
 }
 
@@ -768,34 +845,76 @@ static bool d_RunGlobalFunc(const void* objStr, const void* clsStr, const void* 
             if (std::strcmp(obj, "VRAUDIO") == 0) {
                 if (std::strcmp(fn, "ACTIVE") == 0) return S26AudioStatus() > 0;
                 if (fn[0] >= '0' && fn[0] <= '2' && fn[1] == '\0') {
-                    g_audioMode = fn[0] - '0';
+                    if (!g_inMenuStartupPublish) g_audioMode = fn[0] - '0';
                     return true;
                 }
                 return false;
             }
             if (std::strcmp(obj, "VRCOMFORT") == 0) {
                 if (std::strcmp(cls, "T") == 0 && fn[0] >= '0' && fn[0] <= '3') {
-                    g_turnMode = fn[0] - '0'; return true;
+                    if (!g_inMenuStartupPublish) g_turnMode = fn[0] - '0';
+                    return true;
                 }
                 if (std::strcmp(cls, "V") == 0 && fn[0] >= '0' && fn[0] <= '3') {
-                    g_cfg.vignetteMode = fn[0] - '0'; return true;
+                    if (!g_inMenuStartupPublish) g_cfg.vignetteMode = fn[0] - '0';
+                    return true;
                 }
-                if (std::strcmp(cls, "M") == 0 && fn[0] >= '0' && fn[0] <= '1') {
-                    g_cfg.moveMode = fn[0] - '0'; return true;
+                if (std::strcmp(cls, "M") == 0 && fn[0]) {
+                    if (!g_inMenuStartupPublish) {
+                        if (fn[0] == 'L' || fn[0] == '1') g_cfg.moveMode = 1;
+                        else                              g_cfg.moveMode = 0;
+                    }
+                    return true;
                 }
-                if (std::strcmp(cls, "C") == 0) {
-                    if (fn[0] >= '0' && fn[0] <= '2') g_cfg.physicalCrouch = (fn[0] != '0');
+                if (std::strcmp(cls, "C") == 0 && fn[0]) {
+                    if (fn[0] == 'R') { g_xrOriginSet = false; return true; }
+                    if (!g_inMenuStartupPublish && fn[0] >= '0' && fn[0] <= '2')
+                        g_cfg.physicalCrouch = (fn[0] == '2');
+                    return true;
+                }
+                if (std::strcmp(cls, "R") == 0 && fn[0] == 'C') {
+                    g_xrOriginSet = false;
+                    g_menuQuadAnchored = false;
                     return true;
                 }
                 if (std::strcmp(cls, "W") == 0 && fn[0]) {
-                    float s = std::strtof(fn, nullptr);
-                    if (s >= 0.5f && s <= 2.0f) g_worldScale = s;
+                    if (!g_inMenuStartupPublish) {
+                        float v = std::strtof(fn, nullptr);
+                        float s = (v > 2.5f) ? (0.50f + 0.05f * v) : v;
+                        if (s >= 0.5f && s <= 2.0f) g_worldScale = s;
+                    }
+                    return true;
+                }
+                if (std::strcmp(cls, "D") == 0 && fn[0]) {
+                    float v = std::strtof(fn, nullptr);
+                    // MenuHandler PanelDistanceIndex is 0..65 (default 25 -> 1.75m: 0.50 + 0.05*idx)
+                    float d = (v > 4.0f) ? (0.50f + 0.05f * v) : v;
+                    g_menuQuadDist = std::max(0.8f, std::min(3.5f, d));
+                    g_menuQuadAnchored = false;
+                    return true;
+                }
+                if (std::strcmp(cls, "MIRROR") == 0 && fn[0]) {
+                    if (!g_inMenuStartupPublish) g_cfg.desktopMirror = (fn[0] != '0');
+                    return true;
+                }
+                if (std::strcmp(cls, "INTERACT") == 0 && fn[0]) {
+                    if (!g_inMenuStartupPublish) g_handAimEnabled = (fn[0] != '0');
                     return true;
                 }
                 if (std::strcmp(cls, "SMAA") == 0 && fn[0]) {
-                    g_cfg.smaa = (fn[0] != '0'); return true;
+                    if (std::strcmp(fn, "READY") == 0) return true;
+                    if (!g_inMenuStartupPublish) {
+                        if (std::strcmp(fn, "ARM") == 0)         g_cfg.smaa = true;
+                        else if (std::strcmp(fn, "DISARM") == 0) g_cfg.smaa = false;
+                        else                                     g_cfg.smaa = (fn[0] != '0');
+                    }
+                    return true;
                 }
-                return false;
+                if (std::strcmp(cls, "E") == 0 && fn[0]) {
+                    if (!g_inMenuStartupPublish) g_hideEffectMask = std::atoi(fn);
+                    return true;
+                }
+                return true;
             }
             if (std::strcmp(obj, "VRFX") == 0 && fn[0]) {
                 if (std::strcmp(cls, "SHAKE") == 0) g_cfg.hideShake = (fn[0] != '0');
@@ -819,10 +938,29 @@ static bool d_RunGlobalFunc(const void* objStr, const void* clsStr, const void* 
                 return true;
             }
             if (std::strcmp(obj, "VRSIMRATE") == 0) {
+                if (std::strcmp(fn, "SUPPORTED") == 0) return true;
+                if (std::strcmp(fn, "GET") == 0)       return g_simRate120Active;
+                if (std::strcmp(fn, "ON") == 0 || std::strcmp(fn, "OFF") == 0) {
+                    if (FILE* f = fopen("hpl3vr_simulation_rate.txt", "wb")) {
+                        fputs(fn[1] == 'N' ? "120\n" : "60\n", f);
+                        fclose(f);
+                        return true;
+                    }
+                    return false;
+                }
                 return g_simRate120Active;
             }
+            if (std::strcmp(obj, "VRMODE") == 0 || std::strcmp(obj, "VRLIFE") == 0 ||
+                std::strcmp(obj, "VRMENUC") == 0 || std::strcmp(obj, "VRCFG") == 0) {
+                return true;
+            }
+            if (std::strcmp(obj, "VRBIND") == 0 || std::strcmp(obj, "VREYES") == 0 ||
+                std::strcmp(obj, "VRDEATH") == 0 || std::strcmp(obj, "VROUTLINE") == 0) {
+                return false;
+            }
             if (std::strcmp(obj, "VRINPUT") == 0) {
-                if (std::strcmp(fn, "NATIVE") == 0 || std::strcmp(fn, "GAMEPAD_AIM") == 0) return false;
+                if (std::strcmp(fn, "NATIVE") == 0 || std::strcmp(fn, "GAMEPAD_AIM") == 0 ||
+                    std::strcmp(fn, "PSICONS") == 0) return false;
                 return g_xrOk && g_xr.Ready();
             }
         }
@@ -993,7 +1131,7 @@ static void AnchorMenuQuadInFrontOfHead() {
     // Forward vector in LOCAL space for yaw around +Y (looking down -Z when yaw=0).
     const float fx = -std::sin(yaw);
     const float fz = -std::cos(yaw);
-    const float dist = 1.85f;
+    const float dist = g_menuQuadDist;
 
     g_menuQuadPose.position = { hx + fx * dist, hy, hz + fz * dist };
     g_menuQuadPose.orientation = { 0.0f, std::sin(yaw * 0.5f), 0.0f, std::cos(yaw * 0.5f) };
@@ -1608,6 +1746,15 @@ static void InstallEngineHooks() {
                 (void*)d_NewtonSetAngDamp, (void**)&o_NewtonSetAngDamp);
     }
 
+    if (const char* mo = getenv("HPL3VR_MENU_OVERLAY")) {
+        g_menuOverlayEnabled = (std::atoi(mo) != 0);
+    }
+    p_GetFileSearcher = (PFN_GetFileSearcher)dlsym(RTLD_DEFAULT, "_ZN3hpl10cResources15GetFileSearcherEv");
+    p_FileSearcherAdd = (PFN_FileSearcherAdd)dlsym(RTLD_DEFAULT, "_ZN3hpl13cFileSearcher7AddFileERKSbIwSt11char_traitsIwESaIwEEbb");
+    if (g_menuOverlayEnabled && p_GetFileSearcher && p_FileSearcherAdd) {
+        install("_ZN3hpl10cResources20LoadResourceDirsFileERKSsbb",
+                (void*)d_LoadResDirs, (void**)&o_LoadResDirs);
+    }
     p_gpBase            = (void**)dlsym(RTLD_DEFAULT, "gpBase");
     p_PlayerGetCharBody = (PFN_PlayerGetCharBody)dlsym(RTLD_DEFAULT, "_ZN10cLuxPlayer16GetCharacterBodyEv");
     p_CharBodyAddYaw    = (PFN_CharBodyAddYaw)dlsym(RTLD_DEFAULT, "_ZN3hpl14iCharacterBody6AddYawEf");
@@ -2207,6 +2354,21 @@ void SDL_GL_SwapWindow(SDL_Window* window) {
     }
 
     if (g_xrOk) {
+        // Retry activating MenuHandler's VR Settings UI once SOMA finishes loading its script modules.
+        if (!g_menuRuntimeActivated && g_menuOverlayEnabled && g_xr.Ready() && o_RunGlobalFunc &&
+            (n == 10 || (n % 60) == 0)) {
+            CowStringBuf<char, 32> sObj("MenuHandler");
+            CowStringBuf<char, 32> sCls("cScrMenuHandler");
+            CowStringBuf<char, 32> sFn("HPL3VR_RuntimeActiveOn");
+            g_inMenuStartupPublish = true;
+            bool ok = o_RunGlobalFunc(sObj.stdStrPtr(), sCls.stdStrPtr(), sFn.stdStrPtr());
+            g_inMenuStartupPublish = false;
+            if (ok) {
+                g_menuRuntimeActivated = true;
+                Log("MenuHandler::HPL3VR_RuntimeActiveOn() -> OK (in-game VR Settings active, frame=%llu)",
+                    (unsigned long long)n);
+            }
+        }
         UpdateControllerInput();
 
         bool begun = g_xrFrameBegun;

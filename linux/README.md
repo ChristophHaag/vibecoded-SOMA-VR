@@ -67,6 +67,7 @@ LD_PRELOAD=/path/to/SOMA-VR/linux/libhpl3vr.so \
 | `HPL3VR_SMAA` | `1` | Per-eye SMAA 1x HIGH anti-aliasing (`0` to disable; shares `source/smaa_shader_iu.inc`) |
 | `HPL3VR_DESKTOP_MIRROR` | `1` | Mirror left eye to the desktop window during stereo gameplay (`0` to disable) |
 | `HPL3VR_SIM_RATE` | `60` | Set to `120` (or write `120` in `hpl3vr_simulation_rate.txt`) for experimental 120 Hz simulation rate |
+| `HPL3VR_MENU_OVERLAY` | `1` | Non-destructively mounts `runtime/`'s in-game **VR SETTINGS** menu via `cFileSearcher::AddFile` (`0` to disable) |
 | `HPL3VR_HAND_AIM` | `1` | Set to `0` to fall back to gaze aiming instead of right-hand laser aiming |
 | `HPL3VR_TERMINAL_PULLBACK` | `0.32` | VR camera pullback (metres) when focused on 3D terminals & keypads |
 | `HPL3VR_READ_PULLBACK` | `0.28` | VR camera pullback (metres) when inspecting readable objects |
@@ -110,8 +111,10 @@ Suggested bindings cover `/interaction_profiles/oculus/touch_controller` (also m
 - Physical 6DOF Newton grabbing for free objects with two-handed carry/stabilization, shared `source/authored_grips_el.inc` item grips/curls, and physical 3D hand drag for constrained joints (drawers, doors, levers, wheels)
 - Comfort & gestures: snap turning (30° default, `HPL3VR_TURN_MODE`), per-eye radial vignette (`source/vignette.c.inc`), physical crouch, head-touch flashlight, shoulder holster reach (`source/shoulder_geometry_fy.inc` + 7% buzz), HMD/left-hand locomotion modes, world scale, and `hpl3vr_vr_settings.ini`
 - 3D spatial audio via shared `source/audio_s.c` + `hpl::cLowLevelSoundFmod` hooks (HMD-tracked FMOD Ex listener + official upstream Valve Steam Audio 4.8.1 `libphonon.so` binaural HRTF)
-- GCC 4.8 COW `std::string` `cGlobalScriptFuncs::RunGlobalFunc` bridge (`VRAUDIO`, `VRCOMFORT`, `VRHAND`, `VRSCENE`, `VRUI`, `VRINPUT`)
+- SMAA 1x HIGH per-eye anti-aliasing (`linux/vr_smaa.{h,cpp}`, sharing `source/smaa_shader_iu.inc` + `third_party/smaa/Textures/{AreaTex.h,SearchTex.h}` untouched, OpenGL 3.3 Core Profile) and desktop left-eye mirror (`HPL3VR_DESKTOP_MIRROR`)
+- Experimental 120 Hz simulation rate (`HPL3VR_SIM_RATE=120` or `hpl3vr_simulation_rate.txt`) with Newton damping compensation (`d / (1 + sqrt(1 - d))`)
+- Non-destructive in-memory `runtime/` overlay (`cFileSearcher::AddFile`, zero disk modifications to SOMA) mounting Windows's native-styled in-game **VR SETTINGS** menu (`MenuHandler.hps`, `helper_native_gamepad.hps`, `helper_imgui.hps`, `welcome_body.png`) bridged via GCC 4.8 COW `std::string` `cGlobalScriptFuncs::RunGlobalFunc`
 
-**Remaining differences vs. full Windows `runtime/` script overlay:**
-- Runs directly on unmodified Linux SOMA installs without requiring the 73-script `runtime/` AngelScript overlay (so Windows's in-game VR SETTINGS UI tab, native deferred-lit `cMeshEntity` hands, spatial 3D subtitles, and per-map scripted Omni-Tool/socket/physical-readable rewrites are not yet mounted)
-- Optional post-processing extras (SMAA, 120 Hz simulation rate, NVIDIA-only DFR eye-tracking foveation) are deferred
+**Not ported / intentionally skipped:**
+- NVIDIA-only `GL_NV_shading_rate_image` dynamic foveated rendering (DFR)
+- Per-map Windows story script rewrites (`runtime/maps/*.hps` & prop/socket scripts that rely on the 63 Windows-only `s26n.c` state machines); vanilla SOMA interactions + our native Linux hand-touch/laser/6DOF-grab hooks handle the full campaign without patching SOMA's maps
