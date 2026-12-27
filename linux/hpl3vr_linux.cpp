@@ -527,7 +527,8 @@ static bool                  g_prevPhysHold = false;
 static bool                  g_prevTermTouch = false;
 
 // Tracked SOMA ePlayerState (0=Normal, 1=Grab, 2=Push, 3=Wheel, 4=Slide, 5=SwingDoor, 6=Lever, 7=Tear,
-//                            8=Terminal, 9=HandheldTerminal, 10=Read)
+//                            8=Terminal, 9=HandheldTerminal, 10=Read, 11=Ladder, 12=ClimbLedge,
+//                            13=MovingButton, 14=InteractiveCamAnim, 15=Sit, 18=ZoomArea)
 static std::atomic<int> g_playerState{0};
 static int g_stateLogs = 0;
 
@@ -1158,7 +1159,7 @@ static void d_RenderScene(void* self, float frameTime, void* frustum, void* worl
             vrhands::AimRayVisual ray{};
             int pState = g_playerState.load(std::memory_order_relaxed);
             bool inTerminalState = (pState == 8 || pState == 9);
-            bool hideLaser = (pState >= 1 && pState <= 7) || pState == 10;
+            bool hideLaser = (pState >= 1 && pState <= 7) || pState == 10 || pState == 13;
             if (g_handAimEnabled && !vrphys::IsHolding() && !hideLaser) {
                 std::lock_guard<std::mutex> lk(g_aimMutex);
                 if (g_handAimValid && !g_aimDirectTouch) {
@@ -2070,7 +2071,7 @@ static void UpdateControllerInput() {
         const bool inTerminal = (pState == 8 || pState == 9);
         const bool inRead     = (pState == 10);
         const bool inZoom     = (pState == 18);
-        const bool constrainedDrag = (pState >= 2 && pState <= 7);
+        const bool constrainedDrag = (pState >= 2 && pState <= 7) || (pState == 13);
 
         // Gameplay locomotion (left thumbstick -> WASD; supports HMD-relative [0] or
         // left-hand controller-relative [1] direction; in terminals drive Arrow keys)
@@ -2289,7 +2290,7 @@ static void UpdateControllerInput() {
             } else {
                 g_turnAccumX = 0.0f;
             }
-            const bool allowStickY = termStickFallback || inRead || (in.triggerR > 0.50f);
+            const bool allowStickY = termStickFallback || inRead || constrainedDrag || (in.triggerR > 0.50f);
             if (allowStickY && std::fabs(stickY) > 0.16f) {
                 g_turnAccumY -= stickY * ySpeed;
                 int ty = (int)g_turnAccumY;
