@@ -859,6 +859,8 @@ static void d_LoadResDirs(void* resources, const void* fileStr, bool addMain, bo
         "script/helpers/helper_imgui.hps",
         "script/helpers/helper_vr_guidance_hr.hps",
         "script/helpers/helper_vr_roomscale_hr.hps",
+        "script/modules/DistortionEffectsHandler.hps",
+        "script/modules/EyeTrackingHandler.hps",
         "script/modules/GameOverHandler.hps",
         "script/modules/HintHandler.hps",
         "script/modules/MenuHandler.hps",
@@ -1113,6 +1115,126 @@ static bool HandleRoomscaleToken(void* script, const char* cls, const char* fn) 
     return true;
 }
 
+static void SetScriptReturnVec3(void* script, const float v[3]) {
+    if (!script || !p_ScriptSetGlobalRet) return;
+    char buf[96];
+    std::snprintf(buf, sizeof(buf), "%.6f %.6f %.6f", v[0], v[1], v[2]);
+    CowStringBuf<char, 96> s(buf);
+    p_ScriptSetGlobalRet(script, s.stdStrPtr());
+}
+
+// VRBIND remappable controller button map (7 roles -> source 0..13, or 14=Unassigned).
+// Roles: 0=Jump/Accept, 1=Run/Back, 2=Pause, 3=CenterCamera, 4=Crouch, 5=HandRebase, 6=RecallOmni
+static int  g_bindMap[7] = { 0, 1, 2, 3, 4, 5, 14 };
+static int  g_bindListenRole = -1;
+static bool g_bindWaitRelease = false;
+static int  g_bindPropRole = -1;
+static int  g_bindPropSrc  = -1;
+static bool g_bindChanged  = false;
+
+static void BindSwapRole(int role, int src) {
+    if (role < 0 || role >= 7 || src < 0 || src > 14) return;
+    int prev = g_bindMap[role];
+    if (prev == src) return;
+    if (src < 14) {
+        for (int i = 0; i < 7; ++i) {
+            if (i != role && g_bindMap[i] == src) {
+                g_bindMap[i] = prev;
+                break;
+            }
+        }
+    }
+    g_bindMap[role] = src;
+    g_bindChanged = true;
+}
+
+// Optional OpenXR Eye Gaze bridge state (matching source/eye_bridge_s.inc).
+static uint32_t g_eyeOptions = 3u; // bit0=Env, bit1=AI, bit2=Flashlight, bit3=ExtraDistortion
+static float    g_eyeOriginW[3] = {};
+static float    g_eyeDirW[3]    = {0.0f, 0.0f, -1.0f};
+static float    g_eyeLocal[3]   = {0.0f, 0.0f, -1.0f};
+static bool     g_eyeReadValid  = false;
+
+static bool RefreshEyeGazeWorld() {
+    g_eyeReadValid = false;
+    if (!g_xrOk || !g_xr.Ready() || !g_gameplayMode.load() || !g_hmdCamMatrixValid) return false;
+    const xrs::InputState& in = g_xr.Input();
+    if (!in.eyeValid) return false;
+
+    auto qRot = [](const XrQuaternionf& q, const float v[3], float o[3]) {
+        float tx = 2.0f * (q.y * v[2] - q.z * v[1]);
+        float ty = 2.0f * (q.z * v[0] - q.x * v[2]);
+        float tz = 2.0f * (q.x * v[1] - q.y * v[0]);
+        o[0] = v[0] + q.w * tx + (q.y * tz - q.z * ty);
+        o[1] = v[1] + q.w * ty + (q.z * tx - q.x * tz);
+        o[2] = v[2] + q.w * tz + (q.x * ty - q.y * tx);
+    };
+    const XrQuaternionf invH = {
+        -in.eyeHeadPose.orientation.x, -in.eyeHeadPose.orientation.y,
+        -in.eyeHeadPose.orientation.z,  in.eyeHeadPose.orientation.w
+    };
+    const float fwd[3] = { 0.0f, 0.0f, -1.0f };
+    float rawDir[3], localDir[3];
+    qRot(in.eyePose.orientation, fwd, rawDir);
+    qRot(invH, rawDir, localDir);
+
+    float off[3] = {
+        in.eyePose.position.x - in.eyeHeadPose.position.x,
+        in.eyePose.position.y - in.eyeHeadPose.position.y,
+        in.eyePose.position.z - in.eyeHeadPose.position.z
+    };
+    if (std::sqrt(off[0]*off[0] + off[1]*off[1] + off[2]*off[2]) > 0.20f) return false;
+    float offLocal[3];
+    qRot(invH, off, offLocal);
+
+    const float* M = g_hmdCamMatrix;
+    for (int r = 0; r < 3; ++r) {
+        const float offW = M[r*4+0]*offLocal[0] + M[r*4+1]*offLocal[1] + M[r*4+2]*offLocal[2];
+        g_eyeOriginW[r] = M[r*4+3] + offW * g_worldScale;
+        g_eyeDirW[r]    = M[r*4+0]*localDir[0] + M[r*4+1]*localDir[1] + M[r*4+2]*localDir[2];
+        g_eyeLocal[r]   = localDir[r];
+    }
+    g_eyeReadValid = true;
+    return true;
+}
+
+// Optional HTC Vive Waist Tracker heading calibration (matching source/tracking_q.inc).
+static bool  g_waistCalibrated = false;
+static int   g_waistAxis = 2;
+static float g_waistMountC = 1.0f, g_waistMountS = 0.0f;
+static bool  g_waistValidCur = false;
+static float g_waistC = 1.0f, g_waistS = 0.0f, g_waistYaw = 0.0f;
+
+static bool ComputeWaistHeading(const XrQuaternionf& q, float headC, float headS,
+                                float& outC, float& outS, float& outYaw) {
+    const float x = q.x, y = q.y, z = q.z, w = q.w;
+    const float fc[3] = { -2.0f*(x*z - w*y), -2.0f*(y*z + w*x), 1.0f - 2.0f*(x*x + y*y) };
+    const float fs[3] = { -1.0f + 2.0f*(y*y + z*z), -2.0f*(x*y - w*z), 2.0f*(x*z + w*y) };
+    if (!g_waistCalibrated) {
+        float best = -1.0f;
+        for (int a = 0; a < 3; ++a) {
+            float n = fc[a]*fc[a] + fs[a]*fs[a];
+            if (n > best) { best = n; g_waistAxis = a; }
+        }
+    }
+    const int a = g_waistAxis;
+    const float n = std::hypot(fc[a], fs[a]);
+    if (!(n > 0.15f && n < 1.1f)) return false;
+    const float rc = fc[a] / n, rs = fs[a] / n;
+    if (!g_waistCalibrated) {
+        const float hn = std::hypot(headC, headS);
+        if (!(hn > 0.9f && hn < 1.1f)) return false;
+        const float hc = headC / hn, hs = headS / hn;
+        g_waistMountC = hc * rc + hs * rs;
+        g_waistMountS = hs * rc - hc * rs;
+        g_waistCalibrated = true;
+    }
+    outC = g_waistMountC * rc - g_waistMountS * rs;
+    outS = g_waistMountS * rc + g_waistMountC * rs;
+    outYaw = std::atan2(outS, outC);
+    return true;
+}
+
 static void SetGameplayMode(bool rel, const char* reason, bool resetOrigin);
 
 static bool d_RunGlobalFunc(void* script, const void* objStr, const void* clsStr, const void* fnStr) {
@@ -1150,9 +1272,23 @@ static bool d_RunGlobalFunc(void* script, const void* objStr, const void* clsStr
                         if      (fn[0] == 'B' || fn[0] == '3') g_cfg.moveMode = 3; // body-relative
                         else if (fn[0] == 'L' || fn[0] == '1') g_cfg.moveMode = 1; // left-hand
                         else if (fn[0] == 'R' || fn[0] == '2') g_cfg.moveMode = 2; // right-hand
-                        else                                   g_cfg.moveMode = 0; // head-relative (H / W fallback)
+                        else if (fn[0] == 'W' || fn[0] == '4') { g_cfg.moveMode = 4; g_waistCalibrated = false; } // hip tracker
+                        else                                   g_cfg.moveMode = 0; // head-relative
                     }
                     return true;
+                }
+                if (std::strcmp(cls, "FTRESET") == 0 && fn[0]) {
+                    if (std::strcmp(fn, "CANCEL") == 0) { g_xr.CancelFingerReset(); return true; }
+                    if (std::strcmp(fn, "BEGIN") == 0)  return g_xr.BeginFingerReset();
+                    const uint32_t st = g_xr.FingerResetState();
+                    if (std::strcmp(fn, "WAIT") == 0)   return st == 1u;
+                    if (std::strcmp(fn, "SAMPLE") == 0) return st == 2u;
+                    if (std::strcmp(fn, "DONE") == 0)   return st == 3u;
+                    if (std::strcmp(fn, "FAIL") == 0)   return st == 4u;
+                    if (fn[0] >= '1' && fn[0] <= '5' && fn[1] == '\0') {
+                        return st == 1u && g_xr.FingerResetCountdown() == (uint32_t)(fn[0] - '0');
+                    }
+                    return false;
                 }
                 if (std::strcmp(cls, "A") == 0 && fn[0]) {
                     if (!g_inMenuStartupPublish) g_swapMoveHand = (fn[0] == '1');
@@ -1388,8 +1524,82 @@ static bool d_RunGlobalFunc(void* script, const void* objStr, const void* clsStr
                 std::strcmp(obj, "VRMENUC") == 0 || std::strcmp(obj, "VRCFG") == 0) {
                 return true;
             }
-            if (std::strcmp(obj, "VRBIND") == 0 || std::strcmp(obj, "VREYES") == 0 ||
-                std::strcmp(obj, "VROUTLINE") == 0 || std::strcmp(obj, "VRMESH") == 0 ||
+            if (std::strcmp(obj, "VRBIND") == 0) {
+                if (std::strcmp(fn, "PROFILE") == 0) { g_xr.RefreshInteractionProfiles(); return true; }
+                if (cls[0] == 'P' && (cls[1] == '0' || cls[1] == '1') && cls[2] == '\0' &&
+                    fn[0] >= '0' && fn[0] <= '5' && fn[1] == '\0') {
+                    return g_xr.ProfileIndex(cls[1] - '0') == (fn[0] - '0');
+                }
+                if (std::strcmp(fn, "CANCEL") == 0) {
+                    g_bindListenRole = -1; g_bindPropRole = -1; g_bindPropSrc = -1;
+                    return true;
+                }
+                if (std::strcmp(fn, "CHANGED") == 0) {
+                    bool c = g_bindChanged; g_bindChanged = false; return c;
+                }
+                if (std::strcmp(fn, "LISTEN") == 0) return g_bindListenRole >= 0;
+                if (cls[0] >= '0' && cls[0] <= '6' && cls[1] == '\0') {
+                    const int role = cls[0] - '0';
+                    if (std::strcmp(fn, "BEGIN") == 0) {
+                        g_bindListenRole = role; g_bindWaitRelease = true;
+                        g_bindPropRole = -1; g_bindPropSrc = -1;
+                        return true;
+                    }
+                    if (std::strcmp(fn, "APPLY") == 0) {
+                        if (g_bindPropRole == role && g_bindPropSrc >= 0 && g_bindPropSrc <= 14) {
+                            BindSwapRole(role, g_bindPropSrc);
+                            g_bindListenRole = -1; g_bindPropRole = -1; g_bindPropSrc = -1;
+                            return true;
+                        }
+                        return false;
+                    }
+                    if (fn[0] == 'C' && fn[1]) {
+                        int src = std::atoi(fn + 1);
+                        return g_bindPropRole == role && g_bindPropSrc == src;
+                    }
+                    if (fn[0] == 'Q' && fn[1]) {
+                        int src = std::atoi(fn + 1);
+                        return g_bindMap[role] == src;
+                    }
+                    if (fn[0] >= '0' && fn[0] <= '9') {
+                        if (!g_inMenuStartupPublish) BindSwapRole(role, std::atoi(fn));
+                        return true;
+                    }
+                }
+                return false;
+            }
+            if (std::strcmp(obj, "VREYES") == 0) {
+                if (std::strcmp(fn, "VR") == 0)        return g_xrOk && g_xr.Ready();
+                if (std::strcmp(fn, "AVAILABLE") == 0) return g_xrOk && g_xr.Input().eyeAvailable;
+                if (std::strcmp(fn, "BLINK") == 0)     return false;
+                if (std::strcmp(fn, "ACTIVE") == 0)    return RefreshEyeGazeWorld();
+                if (std::strcmp(fn, "ENV") == 0)       return (g_eyeOptions & 1u) != 0;
+                if (std::strcmp(fn, "AI") == 0)        return (g_eyeOptions & 2u) != 0;
+                if (std::strcmp(fn, "FLASH") == 0)     return (g_eyeOptions & 4u) != 0;
+                if (std::strcmp(fn, "DISTORT") == 0)   return (g_eyeOptions & 8u) != 0;
+                if (std::strcmp(fn, "ORIGIN") == 0) {
+                    if (!RefreshEyeGazeWorld()) return false;
+                    SetScriptReturnVec3(script, g_eyeOriginW);
+                    return true;
+                }
+                if (std::strcmp(fn, "DIRECTION") == 0) {
+                    if (!g_eyeReadValid) return false;
+                    SetScriptReturnVec3(script, g_eyeDirW);
+                    return true;
+                }
+                if (std::strcmp(fn, "LOCAL") == 0) {
+                    if (!g_eyeReadValid) return false;
+                    SetScriptReturnVec3(script, g_eyeLocal);
+                    return true;
+                }
+                if (cls[0] >= '0' && cls[0] <= '3' && cls[1] == '\0' && (fn[0] == '0' || fn[0] == '1')) {
+                    const uint32_t bit = 1u << (cls[0] - '0');
+                    if (fn[0] == '1') g_eyeOptions |= bit; else g_eyeOptions &= ~bit;
+                    return true;
+                }
+                return false;
+            }
+            if (std::strcmp(obj, "VROUTLINE") == 0 || std::strcmp(obj, "VRMESH") == 0 ||
                 std::strcmp(obj, "VRREMOTE") == 0 || std::strcmp(obj, "VROMNIRECALL") == 0) {
                 return false;
             }
@@ -2416,11 +2626,33 @@ static void UpdateControllerInput() {
         }
     };
 
-    // Both thumbstick clicks recenter XR origin and menu quad.
-    bool recenter = in.stickL && in.stickR;
+    // Live VRBIND button capture listener (used by VR SETTINGS > CONTROLS > BUTTON BINDINGS).
+    if (g_bindListenRole >= 0 && g_bindPropRole < 0) {
+        int pressed = -1;
+        for (int k = 0; k < 14; ++k) {
+            if (in.rawBtn[k]) { pressed = k; break; }
+        }
+        if (g_bindWaitRelease) {
+            if (pressed < 0) g_bindWaitRelease = false;
+        } else if (pressed >= 0) {
+            g_bindPropRole = g_bindListenRole;
+            g_bindPropSrc  = pressed;
+            g_bindListenRole = -1;
+        }
+    }
+
+    auto roleDown = [&](int role) -> bool {
+        if (role < 0 || role >= 7) return false;
+        int src = g_bindMap[role];
+        return (src >= 0 && src < 14) ? in.rawBtn[src] : false;
+    };
+
+    // Both thumbstick clicks (or remapped Center Camera button in gameplay) recenter XR origin & menu quad.
+    bool recenter = (in.stickL && in.stickR);
     if (recenter && !g_ctrlPrev.recenter) {
         g_xrOriginSet = false;
         ++g_recenterEpoch;
+        g_waistCalibrated = false;
         g_menuQuadAnchored = false;
         Log("Recentering VR origin + menu quad (L3+R3)");
     }
@@ -2549,8 +2781,9 @@ static void UpdateControllerInput() {
         const bool  sprintStick = g_swapMoveHand ? in.stickR : in.stickL;
         const bool  crouchStick = g_swapMoveHand ? in.stickL : in.stickR;
 
-        // Update continuous torso/shoulder heading (shared source/shoulders_core_r.inc)
-        // for Body-directed movement (moveMode==3) and stable shoulder holsters.
+        // Update optional waist tracker heading + continuous torso/shoulder heading
+        // (shared source/shoulders_core_r.inc) for Body/Hip locomotion and shoulder holsters.
+        g_waistValidCur = false;
         if (g_xrOriginSet && g_xr.View(0).valid && g_xr.View(1).valid) {
             float hp[3] = {
                 0.5f * (g_xr.View(0).pose.position.x + g_xr.View(1).pose.position.x),
@@ -2562,6 +2795,11 @@ static void UpdateControllerInput() {
             const float fz = -(1.0f - 2.0f * (q.x * q.x + q.y * q.y));
             const float hLen = std::hypot(fx, fz);
             const float hYaw = (hLen > 1e-4f) ? std::atan2(-fx, -fz) : 0.0f;
+            if (in.waistValid && hLen > 0.15f) {
+                g_waistValidCur = ComputeWaistHeading(in.waistPose.orientation,
+                                                      -fz / hLen, -fx / hLen,
+                                                      g_waistC, g_waistS, g_waistYaw);
+            }
             float handPos[2][3] = {};
             bool handOk[2] = { in.handValid[0], in.handValid[1] };
             for (int h = 0; h < 2; ++h) {
@@ -2571,11 +2809,11 @@ static void UpdateControllerInput() {
             }
             vrcomfort::UpdateTorsoHeading(NowSec(), g_recenterEpoch, true,
                                           hp, hYaw, hLen, handOk, handPos,
-                                          false, 0.0f);
+                                          g_waistValidCur, g_waistYaw);
         }
 
         // Gameplay locomotion (matching source/s26n.c:4745-4810 & 19513-19524):
-        // moveMode: 0=HMD, 1=left-hand, 2=right-hand, 3=body (continuous torso heading); raw Y on ladders.
+        // moveMode: 0=HMD, 1=left-hand, 2=right-hand, 3=body (torso), 4=hip tracker; raw Y on ladders.
         float locX = 0.0f, locY = 0.0f;
         if (!inTerminal) {
             float r = std::sqrt(rawMoveX * rawMoveX + rawMoveY * rawMoveY);
@@ -2586,7 +2824,10 @@ static void UpdateControllerInput() {
                 float c = 1.0f, s = 0.0f;
                 const bool onLadder = (pState == 11);
                 if (!onLadder) {
-                    if (g_cfg.moveMode == 3) {
+                    if (g_cfg.moveMode == 4 && g_waistValidCur) {
+                        c = g_waistC;
+                        s = g_waistS;
+                    } else if (g_cfg.moveMode == 3) {
                         float torsoYaw = 0.0f;
                         if (vrcomfort::GetTorsoYaw(&torsoYaw)) {
                             c = std::cos(torsoYaw);
@@ -2887,18 +3128,22 @@ static void UpdateControllerInput() {
             QueueMouseMotion((int)g_menuCursorX, (int)g_menuCursorY, rx, ry);
         }
 
-        // Triggers, grips, and buttons
+        // Triggers, grips, and remappable VRBIND buttons (defaults: 0=A Jump, 1=B Run/Back, 2=X Pause/F, 3=Y Tab, 4=L3 Crouch/Sprint, 5=R3 Crouch).
         // SOMA's default keyboard Crouch key is LeftControl (InputHandler.hps).
         const bool modalBack = inTerminal || inRead || inZoom;
-        syncBtn(g_ctrlPrev.lmb, (in.triggerR > 0.50f) || (inTerminal && in.btnA), SDL_BUTTON_LEFT);
-        syncBtn(g_ctrlPrev.rmb, (in.triggerL > 0.50f) || (modalBack && in.btnB), SDL_BUTTON_RIGHT);
-        syncKey(g_ctrlPrev.shift, (in.gripL > 0.50f) || sprintStick || s_dtRun, SDL_SCANCODE_LSHIFT, SDLK_LSHIFT);
+        const bool jumpBtn   = roleDown(0);
+        const bool runBack   = roleDown(1);
+        const bool pauseBtn  = in.menu || (g_bindMap[2] != 2 && roleDown(2));
+        const bool crouchBtn = (g_bindMap[4] != 4) ? roleDown(4) : crouchStick;
+        syncBtn(g_ctrlPrev.lmb, (in.triggerR > 0.50f) || (inTerminal && jumpBtn), SDL_BUTTON_LEFT);
+        syncBtn(g_ctrlPrev.rmb, (in.triggerL > 0.50f) || (modalBack && runBack), SDL_BUTTON_RIGHT);
+        syncKey(g_ctrlPrev.shift, (in.gripL > 0.50f) || sprintStick || s_dtRun || (!modalBack && g_bindMap[1] != 1 && runBack), SDL_SCANCODE_LSHIFT, SDLK_LSHIFT);
         syncKey(g_ctrlPrev.keyE,  in.gripR > 0.50f, SDL_SCANCODE_E, SDLK_e);
-        syncKey(g_ctrlPrev.space, !inTerminal && in.btnA, SDL_SCANCODE_SPACE, SDLK_SPACE);
-        syncKey(g_ctrlPrev.lctrl, physCrouchKey || (!modalBack && (in.btnB || crouchStick)), SDL_SCANCODE_LCTRL, SDLK_LCTRL);
+        syncKey(g_ctrlPrev.space, !inTerminal && jumpBtn, SDL_SCANCODE_SPACE, SDLK_SPACE);
+        syncKey(g_ctrlPrev.lctrl, physCrouchKey || (!modalBack && (in.btnB || crouchBtn)), SDL_SCANCODE_LCTRL, SDLK_LCTRL);
         syncKey(g_ctrlPrev.keyF,  headFlashKey || in.btnX, SDL_SCANCODE_F, SDLK_f);
         syncKey(g_ctrlPrev.keyTab, shoulderTabKey || in.btnY, SDL_SCANCODE_TAB, SDLK_TAB);
-        syncKey(g_ctrlPrev.esc,   in.menu, SDL_SCANCODE_ESCAPE, SDLK_ESCAPE);
+        syncKey(g_ctrlPrev.esc,   pauseBtn, SDL_SCANCODE_ESCAPE, SDLK_ESCAPE);
     }
 }
 

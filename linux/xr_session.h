@@ -27,12 +27,24 @@ struct InputState {
     float gripL = 0.0f, gripR = 0.0f;
     bool  btnA = false, btnB = false, btnX = false, btnY = false;
     bool  menu = false, stickL = false, stickR = false;
+    // Unified 14-button source array matching MenuHandler.hps VRBIND indices 0..13:
+    // 0=RightA, 1=RightB, 2=LeftX/DpadLeft, 3=LeftY/DpadUp, 4=LeftStick, 5=RightStick,
+    // 6=LeftShoulder, 7=RightShoulder, 8=DpadDown, 9=DpadRight, 10=RightX, 11=RightY, 12=View, 13=Menu
+    bool    rawBtn[14] = {};
     bool    handValid[2] = {false, false};
     XrPosef handPose[2]{};
     bool    aimValid[2] = {false, false};
     XrPosef aimPose[2]{};
     bool    fingerValid[2] = {false, false};
-    float   fingerCurl[2][5] = {}; // 0=thumb .. 4=pinky (0..1, thumb 0..0.55)
+    float   fingerCurl[2][5] = {};    // rest-adjusted 0..1 (thumb 0..0.55)
+    float   rawFingerCurl[2][5] = {}; // unadjusted anatomical curl
+    bool    eyeAvailable = false;
+    bool    eyeValid = false;
+    XrPosef eyePose{};
+    XrPosef eyeHeadPose{};
+    bool    waistValid = false;
+    XrPosef waistPose{};
+    int64_t displayTime = 0;
 };
 
 struct Swap {
@@ -55,6 +67,16 @@ public:
     void SyncInput();
     const InputState& Input() const { return mInput; }
     void PulseHaptic(int hand, float amplitude, float durationSec = 0.03f, float frequencyHz = 0.0f);
+
+    // Query active controller profile index per hand (0=Touch, 1=Index, 2=Vive, 3=WMR, 4=Simple, 5=Frame, -1=unknown).
+    void RefreshInteractionProfiles();
+    int  ProfileIndex(int hand) const { return (hand >= 0 && hand < 2) ? mProfileIndex[hand] : -1; }
+
+    // Explicit finger tracking rest-pose calibration (VRCOMFORT/FTRESET, matching source/finger_reset_ea.inc).
+    bool BeginFingerReset();
+    void CancelFingerReset();
+    uint32_t FingerResetState() const { return mFtResetState; } // 0=idle, 1=wait, 2=sample, 3=done, 4=fail
+    uint32_t FingerResetCountdown() const { return mFtResetCountdown; }
 
     void SubmitEye(int eye, GLuint srcFbo, int srcW, int srcH);
     void SubmitQuad(GLuint srcFbo, int srcW, int srcH,
@@ -137,14 +159,40 @@ private:
     XrAction    mActAimPose[2]  = {XR_NULL_HANDLE, XR_NULL_HANDLE};
     XrSpace     mAimSpace[2]    = {XR_NULL_HANDLE, XR_NULL_HANDLE};
     XrAction    mActHaptic[2]   = {XR_NULL_HANDLE, XR_NULL_HANDLE};
+    XrAction    mActExtra[8]    = {}; // Steam Frame extra buttons (indices 6..13)
+    bool        mExtraBound     = false;
     bool        mActionsAttached = false;
 
-    // Optional XR_EXT_hand_tracking support
-    bool                       mHandTrackingEnabled = false;
+    // Optional extensions & trackers
+    bool        mHandTrackingEnabled = false;
+    bool        mMotionRangeEnabled  = false;
+    bool        mFrameExtEnabled     = false;
+    bool        mEyeExtEnabled       = false;
+    bool        mWaistExtEnabled     = false;
+
     XrHandTrackerEXT           mHandTracker[2] = {XR_NULL_HANDLE, XR_NULL_HANDLE};
     PFN_xrCreateHandTrackerEXT pCreateHandTracker = nullptr;
     PFN_xrDestroyHandTrackerEXT pDestroyHandTracker = nullptr;
     PFN_xrLocateHandJointsEXT  pLocateHandJoints = nullptr;
+
+    XrAction mActEyeGaze   = XR_NULL_HANDLE;
+    XrSpace  mEyeSpace     = XR_NULL_HANDLE;
+    XrSpace  mViewSpace    = XR_NULL_HANDLE;
+    XrAction mActWaistPose = XR_NULL_HANDLE;
+    XrSpace  mWaistSpace   = XR_NULL_HANDLE;
+
+    XrPath mProfilePath[6] = {};
+    XrPath mHandSubPath[2] = {};
+    int    mProfileIndex[2] = {0, 0};
+
+    // Finger rest calibration (source/finger_reset_ea.inc)
+    uint32_t mFtResetState = 0;
+    uint32_t mFtResetCountdown = 5;
+    int64_t  mFtResetStart = 0, mFtStableStart = 0, mFtResetLast = 0;
+    float    mFtRestMin[2][5] = {}, mFtRestMax[2][5] = {}, mFtRestSum[2][5] = {};
+    uint32_t mFtRestCount = 0;
+    bool     mFtRestLearned[2][5] = {};
+    float    mFtRestRef[2][5] = {};
 
     PFN_xrGetInstanceProcAddr             xrGetInstanceProcAddr_ = nullptr;
     PFN_xrEnumerateInstanceExtensionProperties pEnumInstanceExts = nullptr;
@@ -182,6 +230,8 @@ private:
     PFN_xrGetActionStateBoolean           pGetActionStateBoolean = nullptr;
     PFN_xrGetActionStateFloat             pGetActionStateFloat = nullptr;
     PFN_xrGetActionStateVector2f          pGetActionStateVector2f = nullptr;
+    PFN_xrGetActionStatePose              pGetActionStatePose = nullptr;
+    PFN_xrGetCurrentInteractionProfile    pGetCurrentProfile = nullptr;
     PFN_xrCreateActionSpace               pCreateActionSpace = nullptr;
     PFN_xrLocateSpace                     pLocateSpace = nullptr;
     PFN_xrApplyHapticFeedback             pApplyHapticFeedback = nullptr;

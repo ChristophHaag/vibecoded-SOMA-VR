@@ -67,25 +67,36 @@ bool Session::LoadLoader() {
 }
 
 bool Session::CreateInstanceAndSystem() {
-    const char* exts[2] = { XR_KHR_OPENGL_ENABLE_EXTENSION_NAME, nullptr };
+    const char* exts[8] = { XR_KHR_OPENGL_ENABLE_EXTENSION_NAME };
     uint32_t extCount = 1;
 
-    // Enable XR_EXT_hand_tracking if advertised by the runtime (e.g. SteamVR + Steam Frame).
+    // Enable optional extensions advertised by the runtime (matching source/tracking_q.inc):
+    // hand tracking, unobstructed finger motion range, Steam Frame controller, eye gaze, waist tracker.
+    static const char* kOptExts[5] = {
+        XR_EXT_HAND_TRACKING_EXTENSION_NAME,
+        "XR_EXT_hand_joints_motion_range",
+        "XR_VALVE_frame_controller_interaction",
+        "XR_EXT_eye_gaze_interaction",
+        "XR_HTCX_vive_tracker_interaction",
+    };
+    bool availOpt[5] = {};
     if (pEnumInstanceExts) {
         uint32_t avail = 0;
-        if (XR_SUCCEEDED(pEnumInstanceExts(nullptr, 0, &avail, nullptr)) && avail > 0 && avail < 256) {
-            XrExtensionProperties props[256]{};
+        if (XR_SUCCEEDED(pEnumInstanceExts(nullptr, 0, &avail, nullptr)) && avail > 0 && avail < 512) {
+            XrExtensionProperties props[512]{};
             for (uint32_t i = 0; i < avail; ++i) props[i].type = XR_TYPE_EXTENSION_PROPERTIES;
             if (XR_SUCCEEDED(pEnumInstanceExts(nullptr, avail, &avail, props))) {
                 for (uint32_t i = 0; i < avail; ++i) {
-                    if (std::strcmp(props[i].extensionName, XR_EXT_HAND_TRACKING_EXTENSION_NAME) == 0) {
-                        exts[extCount++] = XR_EXT_HAND_TRACKING_EXTENSION_NAME;
-                        mHandTrackingEnabled = true;
-                        break;
+                    for (int j = 0; j < 5; ++j) {
+                        if (std::strcmp(props[i].extensionName, kOptExts[j]) == 0) availOpt[j] = true;
                     }
                 }
             }
         }
+    }
+    if (!availOpt[0]) availOpt[1] = false; // motion_range requires hand_tracking
+    for (int j = 0; j < 5; ++j) {
+        if (availOpt[j]) exts[extCount++] = kOptExts[j];
     }
 
     XrInstanceCreateInfo ici{};
@@ -98,8 +109,22 @@ bool Session::CreateInstanceAndSystem() {
     ici.applicationInfo.engineVersion = 3;
     ici.applicationInfo.apiVersion = XR_MAKE_VERSION(1, 0, 0);
 
-    if (!Check(pCreateInstance(&ici, &mInstance), "xrCreateInstance")) return false;
-    if (mHandTrackingEnabled) Say("  enabled extension: %s", XR_EXT_HAND_TRACKING_EXTENSION_NAME);
+    XrResult cr = pCreateInstance(&ici, &mInstance);
+    if (XR_FAILED(cr) && extCount > 1) {
+        Say("  optional OpenXR extensions rejected (%d); retrying base GL extension only", (int)cr);
+        for (int j = 0; j < 5; ++j) availOpt[j] = false;
+        ici.enabledExtensionCount = 1;
+        cr = pCreateInstance(&ici, &mInstance);
+    }
+    if (!Check(cr, "xrCreateInstance")) return false;
+    mHandTrackingEnabled = availOpt[0];
+    mMotionRangeEnabled  = availOpt[1];
+    mFrameExtEnabled     = availOpt[2];
+    mEyeExtEnabled       = availOpt[3];
+    mWaistExtEnabled     = availOpt[4];
+    Say("  OpenXR optional extensions: hands=%d motionRange=%d steamFrame=%d eyeGaze=%d waist=%d",
+        mHandTrackingEnabled ? 1 : 0, mMotionRangeEnabled ? 1 : 0,
+        mFrameExtEnabled ? 1 : 0, mEyeExtEnabled ? 1 : 0, mWaistExtEnabled ? 1 : 0);
 
     auto R = [&](const char* n, void** out) {
         xrGetInstanceProcAddr_(mInstance, n, (PFN_xrVoidFunction*)out);
@@ -137,6 +162,8 @@ bool Session::CreateInstanceAndSystem() {
     R("xrGetActionStateBoolean",             (void**)&pGetActionStateBoolean);
     R("xrGetActionStateFloat",               (void**)&pGetActionStateFloat);
     R("xrGetActionStateVector2f",            (void**)&pGetActionStateVector2f);
+    R("xrGetActionStatePose",                (void**)&pGetActionStatePose);
+    R("xrGetCurrentInteractionProfile",      (void**)&pGetCurrentProfile);
     R("xrCreateActionSpace",                 (void**)&pCreateActionSpace);
     R("xrLocateSpace",                       (void**)&pLocateSpace);
     R("xrApplyHapticFeedback",               (void**)&pApplyHapticFeedback);
@@ -461,6 +488,87 @@ bool Session::CreateActions() {
                 binds, (uint32_t)(sizeof(binds) / sizeof(binds[0])));
     }
 
+    // Explicit Valve Steam Frame controller profile (matching source/frame_dg.inc)
+    if (mFrameExtEnabled) {
+        static const char* kExtraNames[8] = {
+            "left_shoulder", "right_shoulder", "dpad_down", "dpad_right",
+            "right_x", "right_y", "view_button", "menu_button"
+        };
+        static const char* kExtraPaths[8] = {
+            "/user/hand/left/input/bumper/click",  "/user/hand/right/input/bumper/click",
+            "/user/hand/left/input/dpad_down/click", "/user/hand/left/input/dpad_right/click",
+            "/user/hand/right/input/x/click",      "/user/hand/right/input/y/click",
+            "/user/hand/left/input/view/click",    "/user/hand/right/input/menu/click"
+        };
+        bool okExtra = true;
+        for (int k = 0; k < 8; ++k) {
+            if (!mkAct(kExtraNames[k], kExtraNames[k], XR_ACTION_TYPE_BOOLEAN_INPUT, &mActExtra[k])) {
+                okExtra = false;
+                break;
+            }
+        }
+        XrActionSuggestedBinding binds[28];
+        uint32_t nb = 0;
+        binds[nb++] = { mActMove,        pathOf("/user/hand/left/input/thumbstick") };
+        binds[nb++] = { mActTurn,        pathOf("/user/hand/right/input/thumbstick") };
+        binds[nb++] = { mActTriggerL,    pathOf("/user/hand/left/input/trigger/value") };
+        binds[nb++] = { mActTriggerR,    pathOf("/user/hand/right/input/trigger/value") };
+        binds[nb++] = { mActGripL,       pathOf("/user/hand/left/input/squeeze/value") };
+        binds[nb++] = { mActGripR,       pathOf("/user/hand/right/input/squeeze/value") };
+        binds[nb++] = { mActA,           pathOf("/user/hand/right/input/a/click") };
+        binds[nb++] = { mActB,           pathOf("/user/hand/right/input/b/click") };
+        binds[nb++] = { mActX,           pathOf("/user/hand/left/input/dpad_left/click") };
+        binds[nb++] = { mActY,           pathOf("/user/hand/left/input/dpad_up/click") };
+        binds[nb++] = { mActMenu,        pathOf("/user/hand/left/input/dpad_left/click") };
+        binds[nb++] = { mActStickL,      pathOf("/user/hand/left/input/thumbstick/click") };
+        binds[nb++] = { mActStickR,      pathOf("/user/hand/right/input/thumbstick/click") };
+        binds[nb++] = { mActHandPose[0], pathOf("/user/hand/left/input/grip/pose") };
+        binds[nb++] = { mActHandPose[1], pathOf("/user/hand/right/input/grip/pose") };
+        binds[nb++] = { mActAimPose[0],  pathOf("/user/hand/left/input/aim/pose") };
+        binds[nb++] = { mActAimPose[1],  pathOf("/user/hand/right/input/aim/pose") };
+        binds[nb++] = { mActHaptic[0],   pathOf("/user/hand/left/output/haptic") };
+        binds[nb++] = { mActHaptic[1],   pathOf("/user/hand/right/output/haptic") };
+        if (okExtra) {
+            for (int k = 0; k < 8; ++k) binds[nb++] = { mActExtra[k], pathOf(kExtraPaths[k]) };
+        }
+        XrInteractionProfileSuggestedBinding sb{};
+        sb.type = XR_TYPE_INTERACTION_PROFILE_SUGGESTED_BINDING;
+        sb.interactionProfile = pathOf("/interaction_profiles/valve/frame_controller_valve");
+        sb.suggestedBindings = binds;
+        sb.countSuggestedBindings = nb;
+        XrResult fr = pSuggestBindings(mInstance, &sb);
+        if (XR_SUCCEEDED(fr) && okExtra) mExtraBound = true;
+        Say("  suggest bindings %-46s -> %s (%d)",
+            "/interaction_profiles/valve/frame_controller_valve",
+            XR_SUCCEEDED(fr) ? "OK" : "skipped", (int)fr);
+    }
+
+    // Optional OpenXR eye gaze (XR_EXT_eye_gaze_interaction, matching source/eyes_s.inc)
+    if (mEyeExtEnabled) {
+        if (mkAct("eye_gaze", "Eye Gaze", XR_ACTION_TYPE_POSE_INPUT, &mActEyeGaze)) {
+            XrActionSuggestedBinding eb = { mActEyeGaze, pathOf("/user/eyes_ext/input/gaze_ext/pose") };
+            suggest("/interaction_profiles/ext/eye_gaze_interaction", &eb, 1);
+        }
+    }
+
+    // Optional HTC Vive Waist Tracker (XR_HTCX_vive_tracker_interaction, matching source/tracking_q.inc)
+    if (mWaistExtEnabled) {
+        if (mkAct("waist_pose", "Waist Tracker", XR_ACTION_TYPE_POSE_INPUT, &mActWaistPose)) {
+            XrActionSuggestedBinding wb = { mActWaistPose, pathOf("/user/vive_tracker_htcx/role/waist/input/grip/pose") };
+            suggest("/interaction_profiles/htc/vive_tracker_htcx", &wb, 1);
+        }
+    }
+
+    // Cache interaction profile paths for VRBIND profile detection (0=Touch..5=Frame).
+    mHandSubPath[0] = pathOf("/user/hand/left");
+    mHandSubPath[1] = pathOf("/user/hand/right");
+    mProfilePath[0] = pathOf("/interaction_profiles/oculus/touch_controller");
+    mProfilePath[1] = pathOf("/interaction_profiles/valve/index_controller");
+    mProfilePath[2] = pathOf("/interaction_profiles/htc/vive_controller");
+    mProfilePath[3] = pathOf("/interaction_profiles/microsoft/motion_controller");
+    mProfilePath[4] = pathOf("/interaction_profiles/khr/simple_controller");
+    mProfilePath[5] = pathOf("/interaction_profiles/valve/frame_controller_valve");
+
     XrSessionActionSetsAttachInfo attach{};
     attach.type = XR_TYPE_SESSION_ACTION_SETS_ATTACH_INFO;
     attach.countActionSets = 1;
@@ -479,6 +587,27 @@ bool Session::CreateActions() {
 
             sp.action = mActAimPose[i];
             Check(pCreateActionSpace(mSession, &sp, &mAimSpace[i]), "xrCreateActionSpace(aim)");
+        }
+        if (mActEyeGaze) {
+            XrActionSpaceCreateInfo sp{};
+            sp.type = XR_TYPE_ACTION_SPACE_CREATE_INFO;
+            sp.action = mActEyeGaze;
+            sp.poseInActionSpace.orientation.w = 1.0f;
+            if (XR_FAILED(pCreateActionSpace(mSession, &sp, &mEyeSpace))) mEyeSpace = XR_NULL_HANDLE;
+            if (mEyeSpace && pCreateReferenceSpace) {
+                XrReferenceSpaceCreateInfo vs{};
+                vs.type = XR_TYPE_REFERENCE_SPACE_CREATE_INFO;
+                vs.referenceSpaceType = XR_REFERENCE_SPACE_TYPE_VIEW;
+                vs.poseInReferenceSpace.orientation.w = 1.0f;
+                if (XR_FAILED(pCreateReferenceSpace(mSession, &vs, &mViewSpace))) mViewSpace = XR_NULL_HANDLE;
+            }
+        }
+        if (mActWaistPose) {
+            XrActionSpaceCreateInfo sp{};
+            sp.type = XR_TYPE_ACTION_SPACE_CREATE_INFO;
+            sp.action = mActWaistPose;
+            sp.poseInActionSpace.orientation.w = 1.0f;
+            if (XR_FAILED(pCreateActionSpace(mSession, &sp, &mWaistSpace))) mWaistSpace = XR_NULL_HANDLE;
         }
     }
 
@@ -640,6 +769,18 @@ void Session::SyncInput() {
     mInput.menu     = getBool(mActMenu);
     mInput.stickL   = getBool(mActStickL);
     mInput.stickR   = getBool(mActStickR);
+    mInput.displayTime = mFrameState.predictedDisplayTime;
+    mInput.eyeAvailable = (mEyeSpace != XR_NULL_HANDLE && mViewSpace != XR_NULL_HANDLE);
+
+    mInput.rawBtn[0] = mInput.btnA;
+    mInput.rawBtn[1] = mInput.btnB;
+    mInput.rawBtn[2] = mInput.btnX;
+    mInput.rawBtn[3] = mInput.btnY;
+    mInput.rawBtn[4] = mInput.stickL;
+    mInput.rawBtn[5] = mInput.stickR;
+    if (mExtraBound) {
+        for (int k = 0; k < 8; ++k) mInput.rawBtn[6 + k] = getBool(mActExtra[k]);
+    }
 
     if (pLocateSpace && mFrameState.predictedDisplayTime > 0) {
         const XrSpaceLocationFlags need =
@@ -669,8 +810,12 @@ void Session::SyncInput() {
                 out.type = XR_TYPE_HAND_JOINT_LOCATIONS_EXT;
                 out.jointCount = XR_HAND_JOINT_COUNT_EXT;
                 out.jointLocations = joints;
+                XrHandJointsMotionRangeInfoEXT mr{};
+                mr.type = XR_TYPE_HAND_JOINTS_MOTION_RANGE_INFO_EXT;
+                mr.handJointsMotionRange = XR_HAND_JOINTS_MOTION_RANGE_UNOBSTRUCTED_EXT;
                 XrHandJointsLocateInfoEXT li{};
                 li.type = XR_TYPE_HAND_JOINTS_LOCATE_INFO_EXT;
+                li.next = mMotionRangeEnabled ? &mr : nullptr;
                 li.baseSpace = mSpace;
                 li.time = mFrameState.predictedDisplayTime;
                 if (XR_SUCCEEDED(pLocateHandJoints(mHandTracker[i], &li, &out)) &&
@@ -679,6 +824,10 @@ void Session::SyncInput() {
                     for (int f = 0; f < 5; ++f) {
                         float c = 0.0f;
                         if (ComputeFrameCurl(joints, i, f, c)) {
+                            mInput.rawFingerCurl[i][f] = c;
+                            if (mFtRestLearned[i][f] && mFtRestRef[i][f] < 0.92f) {
+                                c = std::max(0.0f, std::min(1.0f, (c - mFtRestRef[i][f]) / (1.0f - mFtRestRef[i][f])));
+                            }
                             mInput.fingerCurl[i][f] = c;
                             ++okCount;
                         }
@@ -687,7 +836,150 @@ void Session::SyncInput() {
                 }
             }
         }
+
+        // Optional eye gaze pose (XR_EXT_eye_gaze_interaction, source/eyes_s.inc)
+        if (mEyeSpace && mViewSpace && mActEyeGaze && pGetActionStatePose) {
+            XrActionStateGetInfo gi{};
+            gi.type = XR_TYPE_ACTION_STATE_GET_INFO;
+            gi.action = mActEyeGaze;
+            XrActionStatePose pst{};
+            pst.type = XR_TYPE_ACTION_STATE_POSE;
+            if (XR_SUCCEEDED(pGetActionStatePose(mSession, &gi, &pst)) && pst.isActive) {
+                XrSpaceLocation eloc{}, hloc{};
+                eloc.type = XR_TYPE_SPACE_LOCATION;
+                hloc.type = XR_TYPE_SPACE_LOCATION;
+                XrEyeGazeSampleTimeEXT stime{};
+                stime.type = XR_TYPE_EYE_GAZE_SAMPLE_TIME_EXT;
+                eloc.next = &stime;
+                const XrSpaceLocationFlags tracked = need |
+                    XR_SPACE_LOCATION_POSITION_TRACKED_BIT | XR_SPACE_LOCATION_ORIENTATION_TRACKED_BIT;
+                if (XR_SUCCEEDED(pLocateSpace(mEyeSpace, mSpace, mFrameState.predictedDisplayTime, &eloc)) &&
+                    (eloc.locationFlags & tracked) == tracked) {
+                    const XrTime ht = (stime.time > 0) ? stime.time : mFrameState.predictedDisplayTime;
+                    if (XR_SUCCEEDED(pLocateSpace(mViewSpace, mSpace, ht, &hloc)) &&
+                        (hloc.locationFlags & need) == need) {
+                        mInput.eyeValid    = true;
+                        mInput.eyePose     = eloc.pose;
+                        mInput.eyeHeadPose = hloc.pose;
+                    }
+                }
+            }
+        }
+
+        // Optional HTC Vive Waist Tracker pose (XR_HTCX_vive_tracker_interaction, source/tracking_q.inc)
+        if (mWaistSpace) {
+            XrSpaceLocation wloc{};
+            wloc.type = XR_TYPE_SPACE_LOCATION;
+            if (XR_SUCCEEDED(pLocateSpace(mWaistSpace, mSpace, mFrameState.predictedDisplayTime, &wloc)) &&
+                (wloc.locationFlags & XR_SPACE_LOCATION_ORIENTATION_VALID_BIT) != 0) {
+                mInput.waistValid = true;
+                mInput.waistPose  = wloc.pose;
+            }
+        }
     }
+
+    // Finger rest-pose reset state machine (matching source/finger_reset_ea.inc).
+    if (mFtResetState == 1 || mFtResetState == 2) {
+        const int64_t now = mFrameState.predictedDisplayTime;
+        if (now <= 0 || now < mFtResetStart) {
+            mFtResetState = 4;
+        } else {
+            const int64_t elapsed = now - mFtResetStart;
+            if (elapsed < 5000000000LL) {
+                mFtResetCountdown = (uint32_t)((5000000000LL - elapsed + 999999999LL) / 1000000000LL);
+            } else {
+                mFtResetState = 2;
+                if (elapsed > 15000000000LL) {
+                    mFtResetState = 4;
+                    Say("Finger rest reset failed: no stable released pose");
+                } else {
+                    bool ok = mInput.fingerValid[0] && mInput.fingerValid[1] &&
+                              mInput.gripL <= 0.05f && mInput.gripR <= 0.05f &&
+                              mInput.triggerL <= 0.05f && mInput.triggerR <= 0.05f;
+                    for (int h = 0; h < 2 && ok; ++h)
+                        for (int f = 0; f < 5 && ok; ++f)
+                            if (!(mInput.rawFingerCurl[h][f] >= 0.0f && mInput.rawFingerCurl[h][f] < 0.92f)) ok = false;
+                    if (!ok) {
+                        mFtStableStart = 0;
+                        mFtRestCount = 0;
+                    } else {
+                        bool restart = (!mFtStableStart || now <= mFtResetLast || (now - mFtResetLast) > 100000000LL);
+                        for (int h = 0; h < 2 && !restart; ++h) {
+                            for (int f = 0; f < 5; ++f) {
+                                float v = mInput.rawFingerCurl[h][f];
+                                if (v < mFtRestMin[h][f] - 0.02f || v > mFtRestMax[h][f] + 0.02f ||
+                                    (mFtRestMax[h][f] - mFtRestMin[h][f]) > 0.04f) {
+                                    restart = true;
+                                    break;
+                                }
+                            }
+                        }
+                        if (restart) {
+                            mFtStableStart = now;
+                            mFtRestCount = 0;
+                            for (int h = 0; h < 2; ++h)
+                                for (int f = 0; f < 5; ++f) {
+                                    mFtRestMin[h][f] = mFtRestMax[h][f] = mInput.rawFingerCurl[h][f];
+                                    mFtRestSum[h][f] = 0.0f;
+                                }
+                        }
+                        ++mFtRestCount;
+                        mFtResetLast = now;
+                        for (int h = 0; h < 2; ++h)
+                            for (int f = 0; f < 5; ++f) {
+                                float v = mInput.rawFingerCurl[h][f];
+                                if (v < mFtRestMin[h][f]) mFtRestMin[h][f] = v;
+                                if (v > mFtRestMax[h][f]) mFtRestMax[h][f] = v;
+                                mFtRestSum[h][f] += v;
+                            }
+                        if ((now - mFtStableStart) >= 750000000LL && mFtRestCount >= 8) {
+                            for (int h = 0; h < 2; ++h)
+                                for (int f = 0; f < 5; ++f) {
+                                    mFtRestRef[h][f] = mFtRestSum[h][f] / (float)mFtRestCount;
+                                    mFtRestLearned[h][f] = true;
+                                }
+                            mFtResetState = 3;
+                            Say("Finger rest reset complete (%u samples)", mFtRestCount);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+void Session::RefreshInteractionProfiles() {
+    if (!mSession || !mSessionRunning || !pGetCurrentProfile) return;
+    for (int h = 0; h < 2; ++h) {
+        if (!mHandSubPath[h]) continue;
+        XrInteractionProfileState st{};
+        st.type = XR_TYPE_INTERACTION_PROFILE_STATE;
+        if (XR_SUCCEEDED(pGetCurrentProfile(mSession, mHandSubPath[h], &st)) && st.interactionProfile != XR_NULL_PATH) {
+            int idx = -1;
+            for (int p = 0; p < 6; ++p) {
+                if (mProfilePath[p] && st.interactionProfile == mProfilePath[p]) { idx = p; break; }
+            }
+            if (idx >= 0) mProfileIndex[h] = idx;
+        }
+    }
+}
+
+bool Session::BeginFingerReset() {
+    if (!mSessionRunning || !mHandTrackingEnabled || !mHandTracker[0] || !mHandTracker[1]) {
+        mFtResetState = 4;
+        return false;
+    }
+    mFtResetStart = mFrameState.predictedDisplayTime;
+    mFtStableStart = 0;
+    mFtResetLast = 0;
+    mFtRestCount = 0;
+    mFtResetCountdown = 5;
+    mFtResetState = 1;
+    return true;
+}
+
+void Session::CancelFingerReset() {
+    mFtResetState = 0;
 }
 
 void Session::PulseHaptic(int hand, float amplitude, float durationSec, float frequencyHz) {
@@ -940,6 +1232,10 @@ void Session::Shutdown() {
         if (mHandTracker[i] && pDestroyHandTracker) pDestroyHandTracker(mHandTracker[i]);
         mHandTracker[i] = XR_NULL_HANDLE;
     }
+    if (mEyeSpace && pDestroySpace)   pDestroySpace(mEyeSpace);
+    if (mViewSpace && pDestroySpace)  pDestroySpace(mViewSpace);
+    if (mWaistSpace && pDestroySpace) pDestroySpace(mWaistSpace);
+    mEyeSpace = mViewSpace = mWaistSpace = XR_NULL_HANDLE;
     if (mActionSet && pDestroyActionSet) pDestroyActionSet(mActionSet);
     mActionSet = XR_NULL_HANDLE;
     mActionsAttached = false;
