@@ -9,10 +9,22 @@
 #include <cstring>
 
 // Direct reuse of Windows asymmetric shoulder holster geometry (source/shoulder_geometry_fy.inc)
-// with zero modifications to the Windows source file.
+// and continuous torso/shoulder heading solver (source/shoulders_core_r.inc).
 namespace shoulder_geom {
+using i32 = int32_t;
+using i64 = int64_t;
+using u32 = uint32_t;
+using u8  = uint8_t;
 static float g_h576apSlotDepthScale = 1.0f;
+static float h9_abs(float x) { return std::fabs(x); }
+static float h5755eb_wrap_pi(float a) {
+    while (a >  3.14159265358979f) a -= 6.28318530717959f;
+    while (a < -3.14159265358979f) a += 6.28318530717959f;
+    return a;
+}
 #include "../source/shoulder_geometry_fy.inc"
+#include "../source/shoulders_core_r.inc"
+static S26RShoulders g_torso{};
 } // namespace shoulder_geom
 
 namespace vrcomfort {
@@ -235,6 +247,71 @@ bool InShoulderSlot(int hand,
         localX - slotX, localY - slotY, localZ - slotZ, 0.15f);
     (void)&shoulder_geom::s26fz_deposit_score;
     return score <= 1.0f;
+}
+
+void UpdateTorsoHeading(double nowSec, unsigned int recenterEpoch, bool valid,
+                        const float headPos[3], float headYawRad, float headHorizLen,
+                        const bool handValid[2], const float handPos[2][3],
+                        bool waistTracked, float waistYawRad) {
+    const int64_t nowNs = (int64_t)(nowSec * 1e9);
+    if (!valid || !headPos) {
+        shoulder_geom::s26fg_shoulder_step(&shoulder_geom::g_torso, nowNs, recenterEpoch,
+                                           0, 0.0f, 0, 0.0f, 0, 0, 0.0f);
+        return;
+    }
+    if (!shoulder_geom::g_torso.valid || shoulder_geom::g_torso.epoch != recenterEpoch) {
+        shoulder_geom::g_torso.headSeen = 0;
+        shoulder_geom::g_torso.headVertical = 0;
+    }
+    const float headRef = shoulder_geom::s26fv_head_reference(
+        &shoulder_geom::g_torso, headYawRad, headHorizLen);
+    const float curYaw = shoulder_geom::g_torso.valid ? shoulder_geom::g_torso.yaw : headRef;
+    const float c = std::cos(curYaw), s = std::sin(curYaw);
+
+    float local[2][3] = {};
+    bool good[2] = { false, false };
+    int reach = 0;
+    for (int h = 0; h < 2; ++h) {
+        if (!handValid[h]) continue;
+        float dx = handPos[h][0] - headPos[0];
+        float dy = handPos[h][1] - headPos[1];
+        float dz = handPos[h][2] - headPos[2];
+        if (!(std::fabs(dx) < 3.0f && std::fabs(dy) < 3.0f && std::fabs(dz) < 3.0f)) continue;
+        local[h][0] =  c * dx - s * dz;
+        local[h][1] =  dy;
+        local[h][2] =  s * dx + c * dz;
+        good[h] = true;
+        const float pad = shoulder_geom::g_torso.reach ? 0.18f : 0.12f;
+        for (int slot = 0; slot < 2; ++slot) {
+            const float sx = slot ? +0.22f : -0.22f;
+            const float sy = -0.14f, sz = 0.10f;
+            const float r = 0.15f + pad;
+            const float ex = (local[h][0] - sx) / 1.5f;
+            const float ey = dy - sy;
+            const float ez = local[h][2] - sz;
+            if (ex*ex + ey*ey + ez*ez < r*r) reach = 1;
+        }
+    }
+    int hands = (good[0] && good[1] && !reach) ? 1 : 0;
+    float handYaw = headRef;
+    if (hands) {
+        for (int h = 0; h < 2; ++h) {
+            if (local[h][2] > -0.10f || local[h][1] > -0.15f) hands = 0;
+        }
+        const float dx = handPos[1][0] - handPos[0][0];
+        const float dz = handPos[1][2] - handPos[0][2];
+        if (local[1][0] - local[0][0] < 0.15f || dx*dx + dz*dz > 1.44f) hands = 0;
+        if (hands) handYaw = std::atan2(-dz, dx);
+    }
+    shoulder_geom::s26fg_shoulder_step(&shoulder_geom::g_torso, nowNs, recenterEpoch, 1,
+                                       headRef, reach, handYaw, hands,
+                                       waistTracked ? 1 : 0, waistYawRad);
+}
+
+bool GetTorsoYaw(float* outYawRad) {
+    if (!shoulder_geom::g_torso.valid) return false;
+    if (outYawRad) *outYawRad = shoulder_geom::g_torso.yaw;
+    return true;
 }
 
 static bool InitVignetteGL(void (*logFn)(const char*, ...)) {

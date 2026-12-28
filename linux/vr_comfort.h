@@ -32,6 +32,15 @@ bool InShoulderSlot(int hand,
                     const float headPos[3], float headYawRad,
                     const float handPos[3], float worldScale);
 
+// Update continuous torso/shoulder heading (shared source/shoulders_core_r.inc) in LOCAL space.
+void UpdateTorsoHeading(double nowSec, unsigned int recenterEpoch, bool valid,
+                        const float headPos[3], float headYawRad, float headHorizLen,
+                        const bool handValid[2], const float handPos[2][3],
+                        bool waistTracked, float waistYawRad);
+
+// Current continuous torso heading in LOCAL space (radians; false if not yet valid).
+bool GetTorsoYaw(float* outYawRad);
+
 // Update vignette fade once per rendered frame (matching source/vignette.c.inc).
 void TickVignette(int mode, bool moving, bool smoothTurning, double nowSec);
 

@@ -14,7 +14,7 @@ all: $(TARGET)
 $(TARGET): $(OBJS)
 	$(CXX) $(LDFLAGS) -o $@ $^ $(LIBS)
 
-%.o: %.cpp xr_session.h inline_hook.h vr_hands.h vr_physics.h vr_comfort.h vr_smaa.h vr_mirror.h ../source/authored_grips_el.inc ../source/shoulder_geometry_fy.inc ../source/smaa_shader_iu.inc ../source/desktop_combine_core_hq.inc
+%.o: %.cpp xr_session.h inline_hook.h vr_hands.h vr_physics.h vr_comfort.h vr_smaa.h vr_mirror.h ../source/authored_grips_el.inc ../source/shoulder_geometry_fy.inc ../source/shoulders_core_r.inc ../source/smaa_shader_iu.inc ../source/desktop_combine_core_hq.inc
 	$(CXX) $(CXXFLAGS) -c -o $@ $<
 
 audio_s.o: ../source/audio_s.c audio_deps_linux.h

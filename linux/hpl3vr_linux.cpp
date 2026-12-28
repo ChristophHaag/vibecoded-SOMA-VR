@@ -147,6 +147,7 @@ static int    g_fullW = 0, g_fullH = 0;
 static int    g_capturedMask = 0;
 
 static bool  g_xrOriginSet = false;
+static uint32_t g_recenterEpoch = 0;
 static float g_xrOrigin[3] = {0, 0, 0};
 static float g_worldScale = 1.0f;
 static float g_curCamBasePos[3] = {0, 0, 0};
@@ -503,6 +504,9 @@ using PFN_EntitySetScaleMul = void (*)(void* entity, const float* scale);
 using PFN_EntitySetMatrix   = void (*)(void* entity, const float* mtx);
 using PFN_PlayerGetCharBody = void* (*)(void* player);
 using PFN_CharBodyAddYaw    = void (*)(void* charBody, float delta);
+using PFN_CharBodySetPos    = void (*)(void* charBody, const float* pos, bool smooth);
+using PFN_CamSetPos         = void (*)(void* camera, const float* pos);
+using PFN_ScriptSetGlobalRet = void (*)(void* script, const void* strPtr);
 using PFN_MapCreateEntity   = void (*)(void* map, const void* nameStr, const void* fileStr,
                                        const float* mtx, const float* scale);
 using PFN_SetCameraPosAdd   = void (*)(void* player, int type, const float* pos);
@@ -557,6 +561,9 @@ static bool                  g_simRate120Active  = false;
 static uint32_t              g_logicTimerCount   = 0;
 static PFN_PlayerGetCharBody p_PlayerGetCharBody = nullptr;
 static PFN_CharBodyAddYaw    p_CharBodyAddYaw    = nullptr;
+static PFN_CharBodySetPos    p_CharBodySetPos    = nullptr;
+static PFN_CamSetPos         p_CamSetPos         = nullptr;
+static PFN_ScriptSetGlobalRet p_ScriptSetGlobalRet = nullptr;
 static PFN_MeshIsVisible     p_MeshIsVisible     = nullptr;
 static PFN_GetLightLevel     p_GetLightLevel     = nullptr;
 static void**                p_gpBase            = nullptr;
@@ -849,10 +856,12 @@ static void d_LoadResDirs(void* resources, const void* fileStr, bool addMain, bo
         "script/effects/Effect_VideoDistortion.hps",
         "script/helpers/helper_native_gamepad.hps",
         "script/helpers/helper_imgui.hps",
+        "script/helpers/helper_vr_roomscale_hr.hps",
         "script/modules/GameOverHandler.hps",
         "script/modules/MenuHandler.hps",
         "script/modules/PlayerHandsHandler.hps",
         "script/player/MoveState_Normal.hps",
+        "script/player/Player.hps",
         "script/player/PlayerState_Interact.hps",
         "graphics/soma_vr/welcome_body.png",
     };
@@ -923,6 +932,182 @@ static void ApplyTextureBudgetPolicy(bool enable) {
     }
 }
 
+// Roomscale collision stepping (matching source/roomscale_hr.inc + roomscale_commit_ie.inc).
+static uint64_t g_roomLastFrame = UINT64_MAX;
+static uint32_t g_roomEpoch = 0;
+static uint32_t g_roomNeutralEpoch = 0;
+static bool  g_roomPending = false;
+static bool  g_roomApplied = false;
+static bool  g_roomSuspend = true;
+static bool  g_roomHaveSample = false;
+static float g_roomNeutral[2] = {0.0f, 0.0f};
+static float g_roomLastHead[2] = {0.0f, 0.0f};
+static float g_roomOriginSnap[3] = {0.0f, 0.0f, 0.0f};
+static float g_roomBasisX[3] = {1.0f, 0.0f, 0.0f};
+static float g_roomBasisZ[3] = {0.0f, 0.0f, 1.0f};
+static int   g_roomLogs = 0;
+
+static bool ApplyRoomscaleStep(const float d[3]) {
+    if (!p_CharBodySetPos || !p_CamSetPos) return false;
+    void* player = g_playerObj;
+    if (!player && p_gpBase && *p_gpBase) player = *(void**)((uint8_t*)(*p_gpBase) + 0x120);
+    if (!player || !p_PlayerGetCharBody) return false;
+    uint8_t* c = (uint8_t*)p_PlayerGetCharBody(player);
+    if (!c) return false;
+    void* cam = *(void**)(c + 0x190);
+    if (!cam || cam != g_cameraObj) return false;
+
+    // Validate and collect all nodes from GCC 4.8 std::list<cVector3f> camera/entity history
+    // lists (iCharacterBody + 0x1b0 and + 0x260) BEFORE mutating anything.
+    float* pts[256];
+    size_t count = 0;
+    const ptrdiff_t lists[2] = { 0x1b0, 0x260 };
+    for (int l = 0; l < 2; ++l) {
+        uint8_t* sentinel = c + lists[l];
+        uint8_t* node = *(uint8_t**)sentinel;
+        uint8_t* prev = sentinel;
+        size_t steps = 0;
+        while (node && node != sentinel) {
+            if (++steps > 128 || count >= 256) return false;
+            if (*(uint8_t**)(node + 8) != prev) return false;
+            float* v = (float*)(node + 16);
+            for (int k = 0; k < 3; ++k) if (!std::isfinite(v[k]) || std::fabs(v[k]) > 1e6f) return false;
+            pts[count++] = v;
+            prev = node;
+            node = *(uint8_t**)node;
+        }
+        if (node != sentinel || *(uint8_t**)(sentinel + 8) != prev) return false;
+    }
+
+    float* pPos  = (float*)(c + 0x4c);
+    float* pLast = (float*)(c + 0x58);
+    float* pCam  = (float*)((uint8_t*)cam + off::kCamPos);
+    float newPos[3], newLast[3], newCam[3];
+    for (int k = 0; k < 3; ++k) {
+        if (!std::isfinite(pPos[k]) || !std::isfinite(pLast[k]) || !std::isfinite(pCam[k])) return false;
+        newPos[k]  = pPos[k]  + d[k];
+        newLast[k] = pLast[k] + d[k];
+        newCam[k]  = pCam[k]  + d[k];
+    }
+
+    for (size_t i = 0; i < count; ++i) {
+        pts[i][0] += d[0];
+        pts[i][1] += d[1];
+        pts[i][2] += d[2];
+    }
+    *(void**)(c + 0x190) = nullptr;
+    p_CharBodySetPos(c, newPos, true);
+    pLast[0] = newLast[0]; pLast[1] = newLast[1]; pLast[2] = newLast[2];
+    *(void**)(c + 0x190) = cam;
+    p_CamSetPos(cam, newCam);
+    return true;
+}
+
+static bool HandleRoomscaleToken(void* script, const char* cls, const char* fn) {
+    if (std::strcmp(fn, "RESET") == 0) {
+        g_roomPending = false;
+        g_roomSuspend = true;
+        return true;
+    }
+    const bool active = g_xrOk && g_xr.Ready() && g_xrOriginSet && g_gameplayMode.load() &&
+                        !g_pausedInGame && !g_scriptHideHands.load(std::memory_order_acquire) &&
+                        g_xr.View(0).valid && g_xr.View(1).valid;
+    if (!active) {
+        g_roomPending = false;
+        g_roomSuspend = true;
+        return false;
+    }
+
+    if (std::strcmp(fn, "QUERY") == 0) {
+        const uint64_t f = g_stereoFrames.load(std::memory_order_relaxed);
+        if (f == g_roomLastFrame || !script || !p_ScriptSetGlobalRet) return false;
+        const uint64_t gap = (g_roomLastFrame == UINT64_MAX) ? 99 : (f - g_roomLastFrame);
+        g_roomLastFrame = f;
+        g_roomPending = false;
+        g_roomApplied = false;
+
+        const float hx = 0.5f * (g_xr.View(0).pose.position.x + g_xr.View(1).pose.position.x);
+        const float hz = 0.5f * (g_xr.View(0).pose.position.z + g_xr.View(1).pose.position.z);
+        float dx = hx - g_xrOrigin[0];
+        float dz = hz - g_xrOrigin[2];
+        if (!std::isfinite(dx) || !std::isfinite(dz) || std::fabs(dx) > 32.0f || std::fabs(dz) > 32.0f) {
+            g_roomSuspend = true;
+            g_roomHaveSample = false;
+            return false;
+        }
+        if (g_roomNeutralEpoch != g_recenterEpoch) {
+            g_roomNeutral[0] = g_roomNeutral[1] = 0.0f;
+            g_roomHaveSample = false;
+            g_roomNeutralEpoch = g_recenterEpoch;
+        }
+        const float jump = std::hypot(hx - g_roomLastHead[0], hz - g_roomLastHead[1]);
+        const bool discontinuity = g_roomHaveSample && (gap > 4 || jump > 0.50f);
+        g_roomLastHead[0] = hx;
+        g_roomLastHead[1] = hz;
+        g_roomHaveSample = true;
+        if (g_roomSuspend || discontinuity) {
+            g_roomNeutral[0] = dx;
+            g_roomNeutral[1] = dz;
+            g_roomSuspend = false;
+            return false;
+        }
+
+        dx -= g_roomNeutral[0];
+        dz -= g_roomNeutral[1];
+        const float len = std::hypot(dx, dz);
+        if (!std::isfinite(len) || len <= 1e-5f) return false;
+        float dist = len * g_worldScale;
+        if (dist > 0.10f) dist = 0.10f;
+        const float s = dist / len;
+        const float cy = std::cos(g_curPlayerYaw), sy = std::sin(g_curPlayerYaw);
+        const float wx = ( cy * dx + sy * dz) * s;
+        const float wz = (-sy * dx + cy * dz) * s;
+
+        char vbuf[96];
+        std::snprintf(vbuf, sizeof(vbuf), "%.6f 0 %.6f", wx, wz);
+        CowStringBuf<char, 96> retStr(vbuf);
+        p_ScriptSetGlobalRet(script, retStr.stdStrPtr());
+
+        g_roomBasisX[0] =  cy * g_worldScale; g_roomBasisX[1] = 0.0f; g_roomBasisX[2] = -sy * g_worldScale;
+        g_roomBasisZ[0] =  sy * g_worldScale; g_roomBasisZ[1] = 0.0f; g_roomBasisZ[2] =  cy * g_worldScale;
+        g_roomOriginSnap[0] = g_xrOrigin[0];
+        g_roomOriginSnap[1] = g_xrOrigin[1];
+        g_roomOriginSnap[2] = g_xrOrigin[2];
+        g_roomEpoch = g_recenterEpoch;
+        g_roomPending = true;
+        return true;
+    }
+
+    const bool isApply = (std::strcmp(fn, "APPLY") == 0);
+    const bool isAck   = (std::strcmp(fn, "ACK") == 0);
+    if ((!isApply && !isAck) || !g_roomPending) return false;
+    if (isAck) g_roomPending = false;
+    if (g_roomEpoch != g_recenterEpoch) return false;
+    if (g_xrOrigin[0] != g_roomOriginSnap[0] || g_xrOrigin[2] != g_roomOriginSnap[2]) return false;
+
+    float d[3] = {0.0f, 0.0f, 0.0f};
+    if (!cls || std::sscanf(cls, "%f,%f,%f", &d[0], &d[1], &d[2]) != 3) return false;
+    if (!std::isfinite(d[0]) || !std::isfinite(d[1]) || !std::isfinite(d[2])) return false;
+    if (std::fabs(d[1]) > 0.0001f || std::hypot(d[0], d[2]) > 0.101f) return false;
+
+    if (isApply) {
+        if (g_roomApplied) return false;
+        g_roomApplied = ApplyRoomscaleStep(d);
+        return g_roomApplied;
+    }
+
+    const float norm = g_roomBasisX[0]*g_roomBasisX[0] + g_roomBasisX[2]*g_roomBasisX[2];
+    if (norm < 0.24f) return false;
+    g_xrOrigin[0] += (d[0]*g_roomBasisX[0] + d[2]*g_roomBasisX[2]) / norm;
+    g_xrOrigin[2] += (d[0]*g_roomBasisZ[0] + d[2]*g_roomBasisZ[2]) / norm;
+    if (g_roomLogs < 4) {
+        ++g_roomLogs;
+        Log("Roomscale step committed #%d: d=(%.3f,%.3f) origin=(%.3f,%.3f)",
+            g_roomLogs, d[0], d[2], g_xrOrigin[0], g_xrOrigin[2]);
+    }
+    return true;
+}
+
 static void SetGameplayMode(bool rel, const char* reason, bool resetOrigin);
 
 static bool d_RunGlobalFunc(void* script, const void* objStr, const void* clsStr, const void* fnStr) {
@@ -935,6 +1120,9 @@ static bool d_RunGlobalFunc(void* script, const void* objStr, const void* clsStr
             if (!cls) cls = "";
             if (!fn)  fn  = "";
 
+            if (std::strcmp(obj, "VRROOM") == 0 && fn[0]) {
+                return HandleRoomscaleToken(script, cls, fn);
+            }
             if (std::strcmp(obj, "VRAUDIO") == 0) {
                 if (std::strcmp(fn, "ACTIVE") == 0) return S26AudioStatus() > 0;
                 if (fn[0] >= '0' && fn[0] <= '2' && fn[1] == '\0') {
@@ -978,13 +1166,14 @@ static bool d_RunGlobalFunc(void* script, const void* objStr, const void* clsStr
                     return true;
                 }
                 if (std::strcmp(cls, "C") == 0 && fn[0]) {
-                    if (fn[0] == 'R') { g_xrOriginSet = false; return true; }
+                    if (fn[0] == 'R') { g_xrOriginSet = false; ++g_recenterEpoch; return true; }
                     if (!g_inMenuStartupPublish && fn[0] >= '0' && fn[0] <= '2')
                         g_cfg.physicalCrouch = (fn[0] == '2');
                     return true;
                 }
                 if (std::strcmp(cls, "R") == 0 && fn[0] == 'C') {
                     g_xrOriginSet = false;
+                    ++g_recenterEpoch;
                     g_menuQuadAnchored = false;
                     return true;
                 }
@@ -1411,6 +1600,7 @@ static void SetGameplayMode(bool rel, const char* reason, bool resetOrigin) {
             g_handAimValid = false;
         } else if (resetOrigin) {
             g_xrOriginSet = false; // re-latch standing origin when entering gameplay
+            ++g_recenterEpoch;
             g_baseYawInit = false;
             g_handFamilyRefreshPending = true;
         }
@@ -2061,6 +2251,9 @@ static void InstallEngineHooks() {
     p_gpBase            = (void**)dlsym(RTLD_DEFAULT, "gpBase");
     p_PlayerGetCharBody = (PFN_PlayerGetCharBody)dlsym(RTLD_DEFAULT, "_ZN10cLuxPlayer16GetCharacterBodyEv");
     p_CharBodyAddYaw    = (PFN_CharBodyAddYaw)dlsym(RTLD_DEFAULT, "_ZN3hpl14iCharacterBody6AddYawEf");
+    p_CharBodySetPos    = (PFN_CharBodySetPos)dlsym(RTLD_DEFAULT, "_ZN3hpl14iCharacterBody11SetPositionERKNS_8cVector3IfEEb");
+    p_CamSetPos         = (PFN_CamSetPos)dlsym(RTLD_DEFAULT, "_ZN3hpl7cCamera11SetPositionERKNS_8cVector3IfEE");
+    p_ScriptSetGlobalRet = (PFN_ScriptSetGlobalRet)dlsym(RTLD_DEFAULT, "_ZN3hpl7cScript19SetGlobalFuncReturnERKSs");
     p_MeshIsVisible     = (PFN_MeshIsVisible)dlsym(RTLD_DEFAULT, "_ZN3hpl11cMeshEntity9IsVisibleEv");
     p_GetLightLevel     = (PFN_GetLightLevel)dlsym(RTLD_DEFAULT, "_ZN18cGlobalScriptFuncs18GetLightLevelAtPosERKN3hpl8cVector3IfEEPNS0_6iLightEf");
     vrphys::InstallHooks(Log);
@@ -2171,6 +2364,7 @@ static void UpdateControllerInput() {
     bool recenter = in.stickL && in.stickR;
     if (recenter && !g_ctrlPrev.recenter) {
         g_xrOriginSet = false;
+        ++g_recenterEpoch;
         g_menuQuadAnchored = false;
         Log("Recentering VR origin + menu quad (L3+R3)");
     }
@@ -2299,8 +2493,33 @@ static void UpdateControllerInput() {
         const bool  sprintStick = g_swapMoveHand ? in.stickR : in.stickL;
         const bool  crouchStick = g_swapMoveHand ? in.stickL : in.stickR;
 
+        // Update continuous torso/shoulder heading (shared source/shoulders_core_r.inc)
+        // for Body-directed movement (moveMode==3) and stable shoulder holsters.
+        if (g_xrOriginSet && g_xr.View(0).valid && g_xr.View(1).valid) {
+            float hp[3] = {
+                0.5f * (g_xr.View(0).pose.position.x + g_xr.View(1).pose.position.x),
+                0.5f * (g_xr.View(0).pose.position.y + g_xr.View(1).pose.position.y),
+                0.5f * (g_xr.View(0).pose.position.z + g_xr.View(1).pose.position.z)
+            };
+            const auto& q = g_xr.View(0).pose.orientation;
+            const float fx = -2.0f * (q.x * q.z + q.w * q.y);
+            const float fz = -(1.0f - 2.0f * (q.x * q.x + q.y * q.y));
+            const float hLen = std::hypot(fx, fz);
+            const float hYaw = (hLen > 1e-4f) ? std::atan2(-fx, -fz) : 0.0f;
+            float handPos[2][3] = {};
+            bool handOk[2] = { in.handValid[0], in.handValid[1] };
+            for (int h = 0; h < 2; ++h) {
+                handPos[h][0] = in.handPose[h].position.x;
+                handPos[h][1] = in.handPose[h].position.y;
+                handPos[h][2] = in.handPose[h].position.z;
+            }
+            vrcomfort::UpdateTorsoHeading(NowSec(), g_recenterEpoch, true,
+                                          hp, hYaw, hLen, handOk, handPos,
+                                          false, 0.0f);
+        }
+
         // Gameplay locomotion (matching source/s26n.c:4745-4810 & 19513-19524):
-        // moveMode: 0=HMD, 1=left-hand, 2=right-hand, 3=body (raw stick); raw Y on ladders.
+        // moveMode: 0=HMD, 1=left-hand, 2=right-hand, 3=body (continuous torso heading); raw Y on ladders.
         float locX = 0.0f, locY = 0.0f;
         if (!inTerminal) {
             float r = std::sqrt(rawMoveX * rawMoveX + rawMoveY * rawMoveY);
@@ -2310,20 +2529,28 @@ static void UpdateControllerInput() {
                 float inY = rawMoveY * scaled;
                 float c = 1.0f, s = 0.0f;
                 const bool onLadder = (pState == 11);
-                if (!onLadder && g_cfg.moveMode != 3) {
-                    const bool useHandL = (g_cfg.moveMode == 1) && in.handValid[0];
-                    const bool useHandR = (g_cfg.moveMode == 2) && in.handValid[1];
-                    const bool haveHmd  = g_xr.View(0).valid;
-                    if (useHandL || useHandR || haveHmd) {
-                        const XrQuaternionf& q = useHandL ? in.handPose[0].orientation
-                                               : useHandR ? in.handPose[1].orientation
-                                                          : g_xr.View(0).pose.orientation;
-                        float fx = -2.0f * (q.x * q.z + q.w * q.y);
-                        float fz = -(1.0f - 2.0f * (q.x * q.x + q.y * q.y));
-                        float n  = std::sqrt(fx * fx + fz * fz);
-                        if (n > 0.15f) {
-                            c = -fz / n;
-                            s = -fx / n;
+                if (!onLadder) {
+                    if (g_cfg.moveMode == 3) {
+                        float torsoYaw = 0.0f;
+                        if (vrcomfort::GetTorsoYaw(&torsoYaw)) {
+                            c = std::cos(torsoYaw);
+                            s = std::sin(torsoYaw);
+                        }
+                    } else {
+                        const bool useHandL = (g_cfg.moveMode == 1) && in.handValid[0];
+                        const bool useHandR = (g_cfg.moveMode == 2) && in.handValid[1];
+                        const bool haveHmd  = g_xr.View(0).valid;
+                        if (useHandL || useHandR || haveHmd) {
+                            const XrQuaternionf& q = useHandL ? in.handPose[0].orientation
+                                                   : useHandR ? in.handPose[1].orientation
+                                                              : g_xr.View(0).pose.orientation;
+                            float fx = -2.0f * (q.x * q.z + q.w * q.y);
+                            float fz = -(1.0f - 2.0f * (q.x * q.x + q.y * q.y));
+                            float n  = std::sqrt(fx * fx + fz * fz);
+                            if (n > 0.15f) {
+                                c = -fz / n;
+                                s = -fx / n;
+                            }
                         }
                     }
                 }
@@ -2455,15 +2682,16 @@ static void UpdateControllerInput() {
                 0.5f * (g_xr.View(0).pose.position.z + g_xr.View(1).pose.position.z)
             };
             const auto& q = g_xr.View(0).pose.orientation;
-            const float headYaw = std::atan2(2.0f * (q.w * q.y + q.x * q.z),
-                                             1.0f - 2.0f * (q.y * q.y + q.x * q.x));
+            float torsoYaw = std::atan2(2.0f * (q.w * q.y + q.x * q.z),
+                                        1.0f - 2.0f * (q.y * q.y + q.x * q.x));
+            vrcomfort::GetTorsoYaw(&torsoYaw);
             const float grips[2] = { in.gripL, in.gripR };
             const double now = NowSec();
             for (int h = 0; h < 2; ++h) {
                 bool inSlot = false;
                 if (in.handValid[h]) {
                     float hp[3] = { in.handPose[h].position.x, in.handPose[h].position.y, in.handPose[h].position.z };
-                    inSlot = vrcomfort::InShoulderSlot(h, headPos, headYaw, hp, g_worldScale);
+                    inSlot = vrcomfort::InShoulderSlot(h, headPos, torsoYaw, hp, g_worldScale);
                 }
                 if (inSlot && (!s_inShoulderPrev[h] || (now - s_shoulderBuzzTime[h]) > 0.14)) {
                     g_xr.PulseHaptic(h, 0.07f, 0.025f);
