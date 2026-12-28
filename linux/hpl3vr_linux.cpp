@@ -173,7 +173,16 @@ static bool  g_menuOverlayEnabled = true;
 static bool  g_menuRuntimeActivated = false;
 static bool  g_handFamilyRefreshPending = false;
 static bool  g_inMenuStartupPublish = false;
-static int   g_hideEffectMask = 0; // bit0=VideoDist, bit1=ChromAb, bit2=ImageTrail
+static int   g_hideEffectMask = 0; // bit0=VideoDist/Lens, bit1=ChromAb, bit2=ImageTrail, bit3=RadialBlur
+static bool  g_swapMoveHand = false;
+static bool  g_fingerTrackingEnabled = true;
+static bool  g_terminalLaserEnabled = true;
+static bool  g_doubleTapSprint = false;
+static std::atomic<bool> g_deathActive{false};
+static std::atomic<bool> g_deathReady{false};
+static std::atomic<bool> g_deathLoading{false};
+static std::atomic<bool> g_deathRetry{false};
+static bool  g_deathNeutral = false;
 static std::atomic<float> g_moveAnalogX{0.0f};
 static std::atomic<float> g_moveAnalogY{0.0f};
 
@@ -614,7 +623,7 @@ static bool d_GetLocalGuiPos(void* self, HplVec3 avStart, HplVec3 avEnd, float* 
                 }
             }
             // 2) Fallback to right-hand 3D laser ray
-            if (!hit) {
+            if (!hit && g_terminalLaserEnabled) {
                 HplVec3 s{ origin[0], origin[1], origin[2] };
                 HplVec3 e{ origin[0] + dir[0] * 4.0f, origin[1] + dir[1] * 4.0f, origin[2] + dir[2] * 4.0f };
                 hit = o_GetLocalGuiPos(self, s, e, avOut);
@@ -809,10 +818,19 @@ static void d_LoadResDirs(void* resources, const void* fileStr, bool addMain, bo
     // Non-destructively overlay SOMA-VR's in-game VR Settings menu + welcome graphic
     // in memory via cFileSearcher::AddFile(..., abReplace=true) without touching SOMA's install dir.
     static const char* kOverlayFiles[] = {
+        "script/effects/Effect_ChromaticAberration.hps",
+        "script/effects/Effect_ImageTrail.hps",
+        "script/effects/Effect_LensDistortion.hps",
+        "script/effects/Effect_RadialBlur.hps",
+        "script/effects/Effect_Shake.hps",
+        "script/effects/Effect_TimeGlitch.hps",
+        "script/effects/Effect_VideoDistortion.hps",
         "script/helpers/helper_native_gamepad.hps",
         "script/helpers/helper_imgui.hps",
+        "script/modules/GameOverHandler.hps",
         "script/modules/MenuHandler.hps",
         "script/modules/PlayerHandsHandler.hps",
+        "script/player/MoveState_Normal.hps",
         "script/player/PlayerState_Interact.hps",
         "graphics/soma_vr/welcome_body.png",
     };
@@ -891,9 +909,27 @@ static bool d_RunGlobalFunc(void* script, const void* objStr, const void* clsStr
                 }
                 if (std::strcmp(cls, "M") == 0 && fn[0]) {
                     if (!g_inMenuStartupPublish) {
-                        if (fn[0] == 'L' || fn[0] == '1') g_cfg.moveMode = 1;
-                        else                              g_cfg.moveMode = 0;
+                        if      (fn[0] == 'B' || fn[0] == '3') g_cfg.moveMode = 3; // body-relative
+                        else if (fn[0] == 'L' || fn[0] == '1') g_cfg.moveMode = 1; // left-hand
+                        else if (fn[0] == 'R' || fn[0] == '2') g_cfg.moveMode = 2; // right-hand
+                        else                                   g_cfg.moveMode = 0; // head-relative (H / W fallback)
                     }
+                    return true;
+                }
+                if (std::strcmp(cls, "A") == 0 && fn[0]) {
+                    if (!g_inMenuStartupPublish) g_swapMoveHand = (fn[0] == '1');
+                    return true;
+                }
+                if (std::strcmp(cls, "F") == 0 && fn[0]) {
+                    if (!g_inMenuStartupPublish) g_fingerTrackingEnabled = (fn[0] != '0');
+                    return true;
+                }
+                if (std::strcmp(cls, "J") == 0 && fn[0]) {
+                    if (!g_inMenuStartupPublish) g_doubleTapSprint = (fn[0] != '0');
+                    return true;
+                }
+                if (std::strcmp(cls, "LASER") == 0 && fn[0]) {
+                    if (!g_inMenuStartupPublish) g_terminalLaserEnabled = (fn[0] != '0');
                     return true;
                 }
                 if (std::strcmp(cls, "C") == 0 && fn[0]) {
@@ -909,18 +945,21 @@ static bool d_RunGlobalFunc(void* script, const void* objStr, const void* clsStr
                 }
                 if (std::strcmp(cls, "W") == 0 && fn[0]) {
                     if (!g_inMenuStartupPublish) {
-                        float v = std::strtof(fn, nullptr);
-                        float s = (v > 2.5f) ? (0.50f + 0.05f * v) : v;
+                        // MenuHandler sends integer slider index 0..30 (50%..200% in 5% steps).
+                        float s = std::strchr(fn, '.') ? std::strtof(fn, nullptr)
+                                                       : (0.50f + 0.05f * (float)std::atoi(fn));
                         if (s >= 0.5f && s <= 2.0f) g_worldScale = s;
                     }
                     return true;
                 }
                 if (std::strcmp(cls, "D") == 0 && fn[0]) {
-                    float v = std::strtof(fn, nullptr);
-                    // MenuHandler PanelDistanceIndex is 0..65 (default 25 -> 1.75m: 0.50 + 0.05*idx)
-                    float d = (v > 4.0f) ? (0.50f + 0.05f * v) : v;
-                    g_menuQuadDist = std::max(0.8f, std::min(3.5f, d));
-                    g_menuQuadAnchored = false;
+                    if (!g_inMenuStartupPublish) {
+                        // MenuHandler sends integer slider index 0..65 (0.75m..4.00m in 0.05m steps).
+                        float d = std::strchr(fn, '.') ? std::strtof(fn, nullptr)
+                                                       : (0.75f + 0.05f * (float)std::atoi(fn));
+                        g_menuQuadDist = std::max(0.75f, std::min(4.0f, d));
+                        g_menuQuadAnchored = false;
+                    }
                     return true;
                 }
                 if (std::strcmp(cls, "MIRROR") == 0 && fn[0]) {
@@ -946,10 +985,17 @@ static bool d_RunGlobalFunc(void* script, const void* objStr, const void* clsStr
                 }
                 return true;
             }
-            if (std::strcmp(obj, "VRFX") == 0 && fn[0]) {
-                if (std::strcmp(cls, "SHAKE") == 0) g_cfg.hideShake = (fn[0] != '0');
-                else if (std::strcmp(cls, "DIST") == 0) g_cfg.hideDistortion = (fn[0] != '0');
-                return true;
+            if (std::strcmp(obj, "VRFX") == 0) {
+                if (std::strcmp(cls, "HideDistortion") == 0) return g_cfg.hideDistortion || ((g_hideEffectMask & 1) != 0);
+                if (std::strcmp(cls, "HideChromatic") == 0)  return g_cfg.hideDistortion || ((g_hideEffectMask & 2) != 0);
+                if (std::strcmp(cls, "HideTrails") == 0)     return g_cfg.hideDistortion || ((g_hideEffectMask & 4) != 0);
+                if (std::strcmp(cls, "HideBlur") == 0)       return g_cfg.hideDistortion || ((g_hideEffectMask & 8) != 0);
+                if (std::strcmp(cls, "SHAKE") == 0 && fn[0]) { g_cfg.hideShake = (fn[0] != '0'); return true; }
+                if (std::strcmp(cls, "DIST") == 0 && fn[0])  { g_cfg.hideDistortion = (fn[0] != '0'); return true; }
+                return false;
+            }
+            if (std::strcmp(obj, "VRBOB") == 0) {
+                return false;
             }
             if (std::strcmp(obj, "VRHAND") == 0 && fn[0]) {
                 static char s_lastHandTok = 0;
@@ -984,14 +1030,56 @@ static bool d_RunGlobalFunc(void* script, const void* objStr, const void* clsStr
                 } else if (fn[0] == 'R') {
                     g_pausedInGame = false;
                     SetGameplayMode(true, "VRLIFE:Resume", false);
-                } else if (fn[0] == 'T' || fn[0] == 'L' || fn[0] == 'N') {
+                } else if (fn[0] == 'T' || fn[0] == 'L' || fn[0] == 'N' || fn[0] == 'B') {
                     g_pausedInGame = false;
+                    g_deathActive.store(false, std::memory_order_release);
+                    g_deathReady.store(false, std::memory_order_release);
+                    g_deathRetry.store(false, std::memory_order_release);
+                    if (fn[0] != 'L') g_deathLoading.store(false, std::memory_order_release);
                     SetGameplayMode(false, "VRLIFE:MenuOrLoad", false);
                 } else if (fn[0] == 'G') {
                     g_pausedInGame = false;
                     SetGameplayMode(true, "VRLIFE:Gameplay", true);
                 }
                 return true;
+            }
+            if (std::strcmp(obj, "VRDRETRY") == 0) {
+                return g_deathRetry.exchange(false, std::memory_order_acq_rel);
+            }
+            if (std::strcmp(obj, "VRDEATH") == 0 && fn[0]) {
+                if (fn[0] == 'Q') {
+                    return g_deathActive.load(std::memory_order_acquire) ||
+                           g_deathLoading.load(std::memory_order_acquire);
+                }
+                if (fn[0] == 'B' && g_xrOk && g_xr.Ready()) {
+                    g_deathReady.store(false, std::memory_order_release);
+                    g_deathRetry.store(false, std::memory_order_release);
+                    g_deathLoading.store(false, std::memory_order_release);
+                    g_deathNeutral = false;
+                    g_deathActive.store(true, std::memory_order_release);
+                    g_pausedInGame = false;
+                    SetGameplayMode(false, "VRDEATH:Begin", false);
+                    return true;
+                }
+                if (fn[0] == 'R' && g_deathActive.load(std::memory_order_acquire)) {
+                    g_deathNeutral = false;
+                    g_deathRetry.store(false, std::memory_order_release);
+                    g_deathReady.store(true, std::memory_order_release);
+                    return true;
+                }
+                if (fn[0] == 'C' && g_deathActive.load(std::memory_order_acquire)) {
+                    g_deathLoading.store(true, std::memory_order_release);
+                    g_deathActive.store(false, std::memory_order_release);
+                    g_deathReady.store(false, std::memory_order_release);
+                    g_deathRetry.store(false, std::memory_order_release);
+                    return true;
+                }
+                if (fn[0] == 'E' && g_deathLoading.load(std::memory_order_acquire)) {
+                    g_deathLoading.store(false, std::memory_order_release);
+                    SetGameplayMode(true, "VRDEATH:Restored", true);
+                    return true;
+                }
+                return false;
             }
             if (std::strcmp(obj, "VRSIMRATE") == 0) {
                 if (std::strcmp(fn, "SUPPORTED") == 0) return true;
@@ -1011,8 +1099,8 @@ static bool d_RunGlobalFunc(void* script, const void* objStr, const void* clsStr
                 return true;
             }
             if (std::strcmp(obj, "VRBIND") == 0 || std::strcmp(obj, "VREYES") == 0 ||
-                std::strcmp(obj, "VRDEATH") == 0 || std::strcmp(obj, "VROUTLINE") == 0 ||
-                std::strcmp(obj, "VRMESH") == 0 || std::strcmp(obj, "VRREMOTE") == 0) {
+                std::strcmp(obj, "VROUTLINE") == 0 || std::strcmp(obj, "VRMESH") == 0 ||
+                std::strcmp(obj, "VRREMOTE") == 0 || std::strcmp(obj, "VROMNIRECALL") == 0) {
                 return false;
             }
             if (std::strcmp(obj, "VRINPUT") == 0) {
@@ -1187,7 +1275,7 @@ static void d_RenderScene(void* self, float frameTime, void* frustum, void* worl
             for (int h = 0; h < 2; ++h) {
                 hfi.handValid[h]   = in.handValid[h];
                 hfi.handPose[h]    = in.handPose[h];
-                hfi.fingerValid[h] = in.fingerValid[h];
+                hfi.fingerValid[h] = g_fingerTrackingEnabled && in.fingerValid[h];
                 hfi.handLight[h]   = g_handLightSmooth[h];
                 for (int f = 0; f < 5; ++f) hfi.fingerCurl[h][f] = in.fingerCurl[h][f];
             }
@@ -1202,7 +1290,8 @@ static void d_RenderScene(void* self, float frameTime, void* frustum, void* worl
             vrhands::AimRayVisual ray{};
             int pState = g_playerState.load(std::memory_order_relaxed);
             bool inTerminalState = (pState == 8 || pState == 9);
-            bool hideLaser = (pState >= 1 && pState <= 7) || pState == 10 || pState == 13;
+            bool hideLaser = (pState >= 1 && pState <= 7) || pState == 10 || pState == 13 ||
+                             (inTerminalState && !g_terminalLaserEnabled);
             if (g_handAimEnabled && !vrphys::IsHolding() && !hideLaser) {
                 std::lock_guard<std::mutex> lk(g_aimMutex);
                 if (g_handAimValid && !g_aimDirectTouch) {
@@ -1575,8 +1664,11 @@ static void d_RenderViewport(void* scene, void* viewport, float frameTime, uint3
     // Update live 6DOF HMD audio frame, right-hand aim pose, comfort vignette, and 6DOF Newton physics grab.
     if (g_xrOk && g_xr.Ready()) {
         const xrs::InputState& vin = g_xr.Input();
-        const bool moving = (std::fabs(vin.moveX) > 0.18f) || (std::fabs(vin.moveY) > 0.18f);
-        const bool smoothTurn = (g_turnMode == 0) && (std::fabs(vin.turnX) > 0.18f);
+        const float vmx = g_swapMoveHand ? vin.turnX : vin.moveX;
+        const float vmy = g_swapMoveHand ? vin.turnY : vin.moveY;
+        const float vtx = g_swapMoveHand ? vin.moveX : vin.turnX;
+        const bool moving = (std::fabs(vmx) > 0.18f) || (std::fabs(vmy) > 0.18f);
+        const bool smoothTurn = (g_turnMode == 0) && (std::fabs(vtx) > 0.18f);
         vrcomfort::TickVignette(g_cfg.vignetteMode, moving, smoothTurn, NowSec());
 
         UpdateAudioHeadFrame(viewBasePos, baseYaw, rotMode == 1 ? oRotMtx : nullptr,
@@ -2032,6 +2124,22 @@ static void UpdateControllerInput() {
     }
     g_ctrlPrev.recenter = recenter;
 
+    // Death retry prompt: require neutral release then any fresh controller press (source/s26n.c:4857-4862).
+    if (g_deathReady.load(std::memory_order_acquire)) {
+        const bool anyBtn = in.btnA || in.btnB || in.btnX || in.btnY ||
+                            in.stickL || in.stickR ||
+                            in.triggerL > 0.55f || in.triggerR > 0.55f ||
+                            in.gripL > 0.55f || in.gripR > 0.55f;
+        if (!anyBtn) {
+            g_deathNeutral = true;
+        } else if (g_deathNeutral) {
+            g_deathNeutral = false;
+            g_deathRetry.store(true, std::memory_order_release);
+        }
+    } else {
+        g_deathNeutral = false;
+    }
+
     const bool gameplay = g_gameplayMode.load();
     if (!gameplay) {
         g_moveAnalogX.store(0.0f, std::memory_order_relaxed);
@@ -2131,25 +2239,33 @@ static void UpdateControllerInput() {
         const bool inZoom     = (pState == 18);
         const bool constrainedDrag = (pState >= 2 && pState <= 7) || (pState == 13);
 
+        // Respect Movement Hand setting (VRCOMFORT/A: 0=Left stick moves, 1=Right stick moves).
+        const float rawMoveX = g_swapMoveHand ? in.turnX : in.moveX;
+        const float rawMoveY = g_swapMoveHand ? in.turnY : in.moveY;
+        const float rawTurnX = g_swapMoveHand ? in.moveX : in.turnX;
+        const float rawTurnY = g_swapMoveHand ? in.moveY : in.turnY;
+        const bool  sprintStick = g_swapMoveHand ? in.stickR : in.stickL;
+        const bool  crouchStick = g_swapMoveHand ? in.stickL : in.stickR;
+
         // Gameplay locomotion (matching source/s26n.c:4745-4810 & 19513-19524):
-        // Rotate deadzoned left-stick input by the tracked HMD yaw (moveMode==0) or left-hand
-        // controller yaw (moveMode==1) in LOCAL space, then dispatch smooth 360-deg analog
-        // movement via cLuxPlayer::OnAnalogInput(eAnalogType_Move=1) (raw Y on ladders).
+        // moveMode: 0=HMD, 1=left-hand, 2=right-hand, 3=body (raw stick); raw Y on ladders.
         float locX = 0.0f, locY = 0.0f;
         if (!inTerminal) {
-            float r = std::sqrt(in.moveX * in.moveX + in.moveY * in.moveY);
+            float r = std::sqrt(rawMoveX * rawMoveX + rawMoveY * rawMoveY);
             if (r > 0.18f) {
                 float scaled = std::min(1.0f, (r - 0.18f) / 0.82f) / r;
-                float inX = in.moveX * scaled;
-                float inY = in.moveY * scaled;
+                float inX = rawMoveX * scaled;
+                float inY = rawMoveY * scaled;
                 float c = 1.0f, s = 0.0f;
                 const bool onLadder = (pState == 11);
-                if (!onLadder) {
-                    const bool useHand = (g_cfg.moveMode == 1) && in.handValid[0];
-                    const bool haveHmd = g_xr.View(0).valid;
-                    if (useHand || haveHmd) {
-                        const XrQuaternionf& q = useHand ? in.handPose[0].orientation
-                                                         : g_xr.View(0).pose.orientation;
+                if (!onLadder && g_cfg.moveMode != 3) {
+                    const bool useHandL = (g_cfg.moveMode == 1) && in.handValid[0];
+                    const bool useHandR = (g_cfg.moveMode == 2) && in.handValid[1];
+                    const bool haveHmd  = g_xr.View(0).valid;
+                    if (useHandL || useHandR || haveHmd) {
+                        const XrQuaternionf& q = useHandL ? in.handPose[0].orientation
+                                               : useHandR ? in.handPose[1].orientation
+                                                          : g_xr.View(0).pose.orientation;
                         float fx = -2.0f * (q.x * q.z + q.w * q.y);
                         float fz = -(1.0f - 2.0f * (q.x * q.x + q.y * q.y));
                         float n  = std::sqrt(fx * fx + fz * fz);
@@ -2175,12 +2291,39 @@ static void UpdateControllerInput() {
         syncKey(g_ctrlPrev.s, !inTerminal && !analogReady && locY < -0.30f, SDL_SCANCODE_S, SDLK_s);
         syncKey(g_ctrlPrev.a, !inTerminal && !analogReady && locX < -0.30f, SDL_SCANCODE_A, SDLK_a);
         syncKey(g_ctrlPrev.d, !inTerminal && !analogReady && locX >  0.30f, SDL_SCANCODE_D, SDLK_d);
-        syncKey(g_ctrlPrev.up,    inTerminal && in.moveY >  0.35f, SDL_SCANCODE_UP,    SDLK_UP);
-        syncKey(g_ctrlPrev.down,  inTerminal && in.moveY < -0.35f, SDL_SCANCODE_DOWN,  SDLK_DOWN);
-        syncKey(g_ctrlPrev.left,  inTerminal && in.moveX < -0.35f, SDL_SCANCODE_LEFT,  SDLK_LEFT);
-        syncKey(g_ctrlPrev.right, inTerminal && in.moveX >  0.35f, SDL_SCANCODE_RIGHT, SDLK_RIGHT);
+        syncKey(g_ctrlPrev.up,    inTerminal && rawMoveY >  0.35f, SDL_SCANCODE_UP,    SDLK_UP);
+        syncKey(g_ctrlPrev.down,  inTerminal && rawMoveY < -0.35f, SDL_SCANCODE_DOWN,  SDLK_DOWN);
+        syncKey(g_ctrlPrev.left,  inTerminal && rawMoveX < -0.35f, SDL_SCANCODE_LEFT,  SDLK_LEFT);
+        syncKey(g_ctrlPrev.right, inTerminal && rawMoveX >  0.35f, SDL_SCANCODE_RIGHT, SDLK_RIGHT);
 
-        // Physical crouch: ducking HMD >34cm below standing origin toggles SOMA crouch (hysteresis 24cm).
+        // Double-tap forward sprint (exact port of source/s26n.c:5002-5018 s26db_sprint_tick).
+        static double s_dtLast = 0.0, s_dtFirst = 0.0;
+        static bool   s_dtReady = false, s_dtFwd = false, s_dtRun = false;
+        {
+            const double now = NowSec();
+            const bool allowDt = g_doubleTapSprint && !inTerminal && !inRead && !inZoom && (pState == 0 || pState == 1);
+            if (!allowDt) {
+                s_dtLast = s_dtFirst = 0.0; s_dtReady = s_dtFwd = s_dtRun = false;
+            } else {
+                if (s_dtLast == 0.0 || (now - s_dtLast) > 0.25) {
+                    s_dtFirst = 0.0; s_dtReady = s_dtFwd = s_dtRun = false;
+                }
+                s_dtLast = now;
+                if (rawMoveX * rawMoveX + rawMoveY * rawMoveY <= 0.04f) {
+                    s_dtRun = false; s_dtFwd = false; s_dtReady = true;
+                }
+                if (s_dtFirst > 0.0 && (now - s_dtFirst) > 0.35) s_dtFirst = 0.0;
+                if (s_dtReady && !s_dtFwd && rawMoveY >= 0.70f && rawMoveX >= -0.50f && rawMoveX <= 0.50f) {
+                    s_dtFwd = true; s_dtReady = false;
+                    if (s_dtFirst > 0.0) { s_dtRun = true; s_dtFirst = 0.0; }
+                    else s_dtFirst = now;
+                }
+            }
+        }
+
+        // Physical crouch: ducking HMD >34cm below standing origin toggles MoveState_Normal's
+        // non-doubling physical crouch (hysteresis 24cm, respects ceiling checks), with
+        // LeftControl fallback if the MoveState_Normal overlay isn't active.
         static bool s_physCrouched = false;
         static int  s_physCrouchPulse = 0;
         if (g_cfg.physicalCrouch && g_xrOriginSet && (pState == 0 || pState == 1) &&
@@ -2190,10 +2333,24 @@ static void UpdateControllerInput() {
             bool want = s_physCrouched ? (dropY > 0.24f) : (dropY > 0.34f);
             if (want != s_physCrouched) {
                 s_physCrouched = want;
-                s_physCrouchPulse = 2; // hold LeftControl briefly so SOMA toggles crouch reliably
-                Log("Physical crouch -> %s (drop=%.2fm)", want ? "CROUCH" : "STAND", dropY);
+                bool handledByScript = false;
+                if (g_menuRuntimeActivated && p_StaticRunGlobal) {
+                    CowStringBuf<char, 32> sObj("MoveState_Normal");
+                    CowStringBuf<char, 32> sCls("cScrMoveState_Normal");
+                    CowStringBuf<char, 32> sFn(want ? "HPL3VR_PhysicalCrouchDown" : "HPL3VR_PhysicalCrouchUp");
+                    handledByScript = p_StaticRunGlobal(sObj.stdStrPtr(), sCls.stdStrPtr(), sFn.stdStrPtr());
+                }
+                if (!handledByScript) s_physCrouchPulse = 2;
+                Log("Physical crouch -> %s (drop=%.2fm, script=%d)",
+                    want ? "CROUCH" : "STAND", dropY, handledByScript ? 1 : 0);
             }
         } else if (!g_cfg.physicalCrouch) {
+            if (s_physCrouched && g_menuRuntimeActivated && p_StaticRunGlobal) {
+                CowStringBuf<char, 32> sObj("MoveState_Normal");
+                CowStringBuf<char, 32> sCls("cScrMoveState_Normal");
+                CowStringBuf<char, 32> sFn("HPL3VR_PhysicalCrouchUp");
+                p_StaticRunGlobal(sObj.stdStrPtr(), sCls.stdStrPtr(), sFn.stdStrPtr());
+            }
             s_physCrouched = false;
         }
         bool physCrouchKey = false;
@@ -2328,11 +2485,11 @@ static void UpdateControllerInput() {
         }
 
         // Thumbstick cursor/turn/rotate
-        float stickX = in.turnX;
-        float stickY = in.turnY;
+        float stickX = rawTurnX;
+        float stickY = rawTurnY;
         if (termStickFallback) {
-            if (std::fabs(in.moveX) > std::fabs(stickX)) stickX = in.moveX;
-            if (std::fabs(in.moveY) > std::fabs(stickY)) stickY = in.moveY;
+            if (std::fabs(rawMoveX) > std::fabs(stickX)) stickX = rawMoveX;
+            if (std::fabs(rawMoveY) > std::fabs(stickY)) stickY = rawMoveY;
         }
         const float xSpeed = termStickFallback ? 18.0f : g_turnSpeed;
         const float ySpeed = termStickFallback ? 18.0f : g_turnSpeed;
@@ -2399,10 +2556,10 @@ static void UpdateControllerInput() {
         const bool modalBack = inTerminal || inRead || inZoom;
         syncBtn(g_ctrlPrev.lmb, (in.triggerR > 0.50f) || (inTerminal && in.btnA), SDL_BUTTON_LEFT);
         syncBtn(g_ctrlPrev.rmb, (in.triggerL > 0.50f) || (modalBack && in.btnB), SDL_BUTTON_RIGHT);
-        syncKey(g_ctrlPrev.shift, (in.gripL > 0.50f) || in.stickL, SDL_SCANCODE_LSHIFT, SDLK_LSHIFT);
+        syncKey(g_ctrlPrev.shift, (in.gripL > 0.50f) || sprintStick || s_dtRun, SDL_SCANCODE_LSHIFT, SDLK_LSHIFT);
         syncKey(g_ctrlPrev.keyE,  in.gripR > 0.50f, SDL_SCANCODE_E, SDLK_e);
         syncKey(g_ctrlPrev.space, !inTerminal && in.btnA, SDL_SCANCODE_SPACE, SDLK_SPACE);
-        syncKey(g_ctrlPrev.lctrl, physCrouchKey || (!modalBack && (in.btnB || in.stickR)), SDL_SCANCODE_LCTRL, SDLK_LCTRL);
+        syncKey(g_ctrlPrev.lctrl, physCrouchKey || (!modalBack && (in.btnB || crouchStick)), SDL_SCANCODE_LCTRL, SDLK_LCTRL);
         syncKey(g_ctrlPrev.keyF,  headFlashKey || in.btnX, SDL_SCANCODE_F, SDLK_f);
         syncKey(g_ctrlPrev.keyTab, shoulderTabKey || in.btnY, SDL_SCANCODE_TAB, SDLK_TAB);
         syncKey(g_ctrlPrev.esc,   in.menu, SDL_SCANCODE_ESCAPE, SDLK_ESCAPE);
@@ -2717,7 +2874,14 @@ void SDL_GL_SwapWindow(SDL_Window* window) {
             if (useStereo) {
                 g_xr.SubmitEye(0, g_eyeFbo[0], g_eyeW, g_eyeH);
                 g_xr.SubmitEye(1, g_eyeFbo[1], g_eyeW, g_eyeH);
-                if (g_cfg.desktopMirror) CompositeMirror();
+                if (g_cfg.desktopMirror) {
+                    CompositeMirror();
+                } else if (ResolveGlFns()) {
+                    p_glBindFramebuffer(GL_DRAW_FRAMEBUFFER_, 0);
+                    glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
+                    glClear(GL_COLOR_BUFFER_BIT);
+                    p_glBindFramebuffer(GL_FRAMEBUFFER_, 0);
+                }
             } else {
                 // Head-tracked 16:9 floating quad for intro screens, main menu, pause menu.
                 // Always read FBO 0 (the final composited swapbuffer) so 2D pause/main ImGui

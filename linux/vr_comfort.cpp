@@ -102,7 +102,7 @@ static void ParseIniFile(const char* path, Settings& s, void (*logFn)(const char
             if (v >= 0 && v <= 3) { s.vignetteMode = v; ++count; }
         } else if (std::strcmp(p, "MoveMode") == 0) {
             int v = std::atoi(val);
-            if (v >= 0 && v <= 1) { s.moveMode = v; ++count; }
+            if (v >= 0 && v <= 3) { s.moveMode = v; ++count; }
         } else if (std::strcmp(p, "WorldScale") == 0) {
             float v = std::strtof(val, nullptr);
             if (v >= 0.5f && v <= 2.0f) { s.worldScale = v; ++count; }
@@ -159,7 +159,7 @@ void LoadSettings(Settings& out, void (*logFn)(const char*, ...)) {
         int m = std::atoi(v); if (m >= 0 && m <= 3) out.vignetteMode = m;
     }
     if (const char* v = getenv("HPL3VR_MOVE_MODE")) {
-        int m = std::atoi(v); if (m >= 0 && m <= 1) out.moveMode = m;
+        int m = std::atoi(v); if (m >= 0 && m <= 3) out.moveMode = m;
     }
     if (const char* v = getenv("HPL3VR_WORLD_SCALE")) {
         float f = std::strtof(v, nullptr); if (f >= 0.5f && f <= 2.0f) out.worldScale = f;
