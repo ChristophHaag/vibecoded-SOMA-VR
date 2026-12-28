@@ -181,6 +181,10 @@ static bool  g_swapMoveHand = false;
 static bool  g_fingerTrackingEnabled = true;
 static bool  g_terminalLaserEnabled = true;
 static bool  g_doubleTapSprint = false;
+static bool  g_remoteGrabEnabled = false;
+static float g_remoteRangeM = 2.0f;
+static void* g_outlineEntity = nullptr;
+static uint64_t g_outlineFrame = 0;
 static std::atomic<bool> g_deathActive{false};
 static std::atomic<bool> g_deathReady{false};
 static std::atomic<bool> g_deathLoading{false};
@@ -523,6 +527,8 @@ using PFN_GetFileSearcher   = void* (*)(void* resources);
 using PFN_FileSearcherAdd   = void (*)(void* fileSearcher, const void* wpathStr, bool addToCache, bool replace);
 using PFN_MeshIsVisible     = bool (*)(void* meshEntity);
 using PFN_GetLightLevel     = float (*)(const float* pos, void* skipLight, float radiusAdd);
+using PFN_AddEdgeGlow       = void (*)(void* effectHandler, void* entity, const float* rgba4,
+                                       float alpha, float thickness, float lightLimit);
 
 static PFN_RenderViewport    o_RenderViewport    = nullptr;
 static PFN_RenderScene       o_RenderScene       = nullptr;
@@ -567,6 +573,7 @@ static PFN_CamSetPos         p_CamSetPos         = nullptr;
 static PFN_ScriptSetGlobalRet p_ScriptSetGlobalRet = nullptr;
 static PFN_MeshIsVisible     p_MeshIsVisible     = nullptr;
 static PFN_GetLightLevel     p_GetLightLevel     = nullptr;
+static PFN_AddEdgeGlow       p_AddEdgeGlow       = nullptr;
 static void**                p_gpBase            = nullptr;
 static void*                 g_playerObj         = nullptr;
 static std::atomic<double>   g_scriptedHandsSeenTime{0.0};
@@ -595,6 +602,7 @@ static void d_PlayerChangeState(void* player, int state) {
     int prev = g_playerState.exchange(state, std::memory_order_acq_rel);
     vrphys::SetGrabStateActive(state == 1);
     if (prev != state) {
+        g_outlineEntity = nullptr;
         if (state == 8 || state == 10 || state == 18) {
             // Lock world-space pullback axis at entry so turning your head has zero swimming.
             const float yaw = g_lastCamYaw;
@@ -848,6 +856,8 @@ static void d_LoadResDirs(void* resources, const void* fileStr, bool addMain, bo
     // Non-destructively overlay SOMA-VR's in-game VR Settings menu + welcome graphic
     // in memory via cFileSearcher::AddFile(..., abReplace=true) without touching SOMA's install dir.
     static const char* kOverlayFiles[] = {
+        "core/shaders/hpsl/deferred_base_vtx.hpsl",
+        "core/shaders/hpsl/game_edge_glow.hpsl",
         "script/effects/Effect_ChromaticAberration.hps",
         "script/effects/Effect_ImageTrail.hps",
         "script/effects/Effect_LensDistortion.hps",
@@ -862,6 +872,7 @@ static void d_LoadResDirs(void* resources, const void* fileStr, bool addMain, bo
         "script/modules/DistortionEffectsHandler.hps",
         "script/modules/EyeTrackingHandler.hps",
         "script/modules/GameOverHandler.hps",
+        "script/modules/HighlightEffectHandler.hps",
         "script/modules/HintHandler.hps",
         "script/modules/MenuHandler.hps",
         "script/modules/PlayerHandsHandler.hps",
@@ -1306,6 +1317,19 @@ static bool d_RunGlobalFunc(void* script, const void* objStr, const void* clsStr
                     if (!g_inMenuStartupPublish) g_terminalLaserEnabled = (fn[0] != '0');
                     return true;
                 }
+                if (std::strcmp(cls, "REMOTE") == 0 && fn[0]) {
+                    if (!g_inMenuStartupPublish) {
+                        g_remoteGrabEnabled = (fn[0] != '0');
+                        if (!g_remoteGrabEnabled) g_outlineEntity = nullptr;
+                    }
+                    return true;
+                }
+                if (std::strcmp(cls, "RRANGE") == 0 && fn[0]) {
+                    if (!g_inMenuStartupPublish && fn[0] >= '0' && fn[0] <= '4') {
+                        g_remoteRangeM = 1.0f + 0.5f * (float)(fn[0] - '0');
+                    }
+                    return true;
+                }
                 if (std::strcmp(cls, "C") == 0 && fn[0]) {
                     if (fn[0] == 'R') { g_xrOriginSet = false; ++g_recenterEpoch; return true; }
                     if (!g_inMenuStartupPublish && fn[0] >= '0' && fn[0] <= '2')
@@ -1599,8 +1623,31 @@ static bool d_RunGlobalFunc(void* script, const void* objStr, const void* clsStr
                 }
                 return false;
             }
-            if (std::strcmp(obj, "VROUTLINE") == 0 || std::strcmp(obj, "VRMESH") == 0 ||
-                std::strcmp(obj, "VRREMOTE") == 0 || std::strcmp(obj, "VROMNIRECALL") == 0) {
+            if (std::strcmp(obj, "VRACCESS") == 0) {
+                return g_remoteGrabEnabled;
+            }
+            if (std::strcmp(obj, "VRREMOTE") == 0) {
+                return true;
+            }
+            if (std::strcmp(obj, "VROUTLINE") == 0) {
+                if (std::strcmp(cls, "POST") == 0 && std::strcmp(fn, "Q") == 0 &&
+                    g_remoteGrabEnabled && g_gameplayMode.load() && !g_pausedInGame &&
+                    !vrphys::IsHolding() && g_outlineEntity && p_AddEdgeGlow && p_gpBase && *p_gpBase) {
+                    const uint64_t f = g_stereoFrames.load(std::memory_order_relaxed);
+                    if (f >= g_outlineFrame && (f - g_outlineFrame) <= 2) {
+                        void* effect = *(void**)((uint8_t*)(*p_gpBase) + 0xb0);
+                        if (effect) {
+                            // w=2.0 tags our 3mm rim-glow shell in deferred_base_vtx/game_edge_glow.hpsl
+                            const float color[4] = { 0.20f, 0.75f, 0.90f, 2.0f };
+                            p_AddEdgeGlow(effect, g_outlineEntity, color, 0.45f, 0.30f, 100.0f);
+                        }
+                    } else {
+                        g_outlineEntity = nullptr;
+                    }
+                }
+                return true;
+            }
+            if (std::strcmp(obj, "VRMESH") == 0 || std::strcmp(obj, "VROMNIRECALL") == 0) {
                 return false;
             }
             if (std::strcmp(obj, "VRINPUT") == 0) {
@@ -1675,27 +1722,38 @@ static bool d_GetClosestEntity(const float* avStart, const float* avDir,
                     origin[1] - dir[1] * kLaserBack,
                     origin[2] - dir[2] * kLaserBack
                 };
+                const float effMaxDist = (g_remoteGrabEnabled && g_playerState.load(std::memory_order_relaxed) == 0 &&
+                                          !vrphys::IsHolding())
+                                             ? std::max(afMaxDist, g_remoteRangeM)
+                                             : afMaxDist;
                 const float* useStart = directTouch ? touchStart : laserStart;
                 const float  useBack  = directTouch ? 0.10f : kLaserBack;
                 const float  useMax   = directTouch ? std::min(afMaxDist + useBack, 0.28f)
-                                                    : (afMaxDist + kLaserBack);
+                                                    : (effMaxDist + kLaserBack);
                 bool hit = o_GetClosestEntity(useStart, dir, useMax, alInteractType, abCheckLOS, apOut);
 
                 bool interactableHit = false;
-                float hitDist = std::min(afMaxDist, 1.5f);
+                float hitDist = std::min(effMaxDist, 1.5f);
                 if (hit) {
                     float* pDist = (float*)((uint8_t*)apOut + 0x10);
                     float d = *pDist - useBack;
                     if (d < 0.01f) d = 0.01f;
                     *pDist = d;
-                    if (std::isfinite(d) && d > 0.01f && d <= afMaxDist) hitDist = d;
+                    if (std::isfinite(d) && d > 0.01f && d <= effMaxDist) hitDist = d;
                     void* body = *(void**)((uint8_t*)apOut + 0x18);
                     void* ent  = *(void**)((uint8_t*)apOut + 0x20);
                     interactableHit = isInteractable(ent, body);
+                    if (interactableHit && g_remoteGrabEnabled && !directTouch && d > 0.35f) {
+                        g_outlineEntity = ent;
+                        g_outlineFrame  = g_stereoFrames.load(std::memory_order_relaxed);
+                    } else if (!interactableHit) {
+                        g_outlineEntity = nullptr;
+                    }
                     const char* ename = ent ? *(const char* const*)((const uint8_t*)ent + 0xb0) : nullptr;
                     vrphys::NoteFocusedEntityName(interactableHit ? ename : nullptr);
                 } else {
                     directTouch = false;
+                    g_outlineEntity = nullptr;
                     vrphys::NoteFocusedEntityName(nullptr);
                 }
                 {
@@ -1855,6 +1913,7 @@ static void SetGameplayMode(bool rel, const char* reason, bool resetOrigin) {
         vrphys::SetEnabled(rel);
         if (!rel) {
             g_menuQuadAnchored = false;
+            g_outlineEntity = nullptr;
             vrhud::UpdateFrame(false, nullptr, g_worldScale, 0, g_recenterEpoch);
             if (!g_pausedInGame) vrhud::ResetWorldRefs();
             std::lock_guard<std::mutex> lk(g_aimMutex);
@@ -2521,6 +2580,7 @@ static void InstallEngineHooks() {
     p_ScriptSetGlobalRet = (PFN_ScriptSetGlobalRet)dlsym(RTLD_DEFAULT, "_ZN3hpl7cScript19SetGlobalFuncReturnERKSs");
     p_MeshIsVisible     = (PFN_MeshIsVisible)dlsym(RTLD_DEFAULT, "_ZN3hpl11cMeshEntity9IsVisibleEv");
     p_GetLightLevel     = (PFN_GetLightLevel)dlsym(RTLD_DEFAULT, "_ZN18cGlobalScriptFuncs18GetLightLevelAtPosERKN3hpl8cVector3IfEEPNS0_6iLightEf");
+    p_AddEdgeGlow       = (PFN_AddEdgeGlow)dlsym(RTLD_DEFAULT, "_ZN17cLuxEffectHandler17AddEdgeGlowObjectEP10iLuxEntityRKN3hpl6cColorEfff");
     vrphys::InstallHooks(Log);
     vrhud::InstallHooks(Log);
 
