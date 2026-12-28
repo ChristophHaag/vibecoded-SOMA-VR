@@ -174,6 +174,8 @@ static bool  g_menuRuntimeActivated = false;
 static bool  g_handFamilyRefreshPending = false;
 static bool  g_inMenuStartupPublish = false;
 static int   g_hideEffectMask = 0; // bit0=VideoDist, bit1=ChromAb, bit2=ImageTrail
+static std::atomic<float> g_moveAnalogX{0.0f};
+static std::atomic<float> g_moveAnalogY{0.0f};
 
 // GCC 4.8 libstdc++ COW std::basic_string<CharT> stack helper (24-byte header before data).
 // Negative refcount (-1 = leaked/unsharable) forces SOMA's _M_grab to deep-copy instead of
@@ -449,7 +451,8 @@ using PFN_GetWindowFocus = bool (*)(void* self);
 using PFN_SetRelMouse = void (*)(void* self, bool rel);
 using PFN_CameraFloat = void (*)(void* camera, float val);
 using PFN_CamUpdateMatrices = void (*)(void* camera);
-using PFN_PlayerAnalog = void (*)(void* player, int analogId, const float* vec3);
+using PFN_InputHandlerUpdate = void (*)(void* self, float dt);
+using PFN_BroadcastAnalog    = void (*)(void* luxBase, int analogId, const float* vec3);
 
 struct HplVec3 { float x, y, z; };
 using PFN_GetClosestEntity = bool (*)(const float* avStart, const float* avDir,
@@ -493,7 +496,8 @@ static PFN_SetRelMouse       o_SetRelMouse       = nullptr;
 static PFN_CameraFloat       o_CamAddYaw         = nullptr;
 static PFN_CameraFloat       o_CamSetYaw         = nullptr;
 static PFN_CamUpdateMatrices o_CamUpdateMatrices = nullptr;
-static PFN_PlayerAnalog      p_PlayerAnalog      = nullptr;
+static PFN_InputHandlerUpdate o_InputHandlerUpdate = nullptr;
+static PFN_BroadcastAnalog   p_BroadcastAnalog   = nullptr;
 static PFN_GetClosestEntity  o_GetClosestEntity  = nullptr;
 static PFN_MapHelperClosest  p_MapHelperClosest  = nullptr;
 static PFN_EntCanInteract    p_EntCanInteract    = nullptr;
@@ -1121,6 +1125,19 @@ static bool d_GetClosestEntity(const float* avStart, const float* avDir,
         }
     }
     return o_GetClosestEntity(avStart, avDir, afMaxDist, alInteractType, abCheckLOS, apOut);
+}
+
+static void d_InputHandlerUpdate(void* self, float dt) {
+    o_InputHandlerUpdate(self, dt);
+    if (g_xrOk && g_xr.Ready() && g_gameplayMode.load() &&
+        p_BroadcastAnalog && p_gpBase && *p_gpBase) {
+        float mx = g_moveAnalogX.load(std::memory_order_relaxed);
+        float my = g_moveAnalogY.load(std::memory_order_relaxed);
+        if (std::fabs(mx) > 0.01f || std::fabs(my) > 0.01f) {
+            const float moveVec[3] = { mx, my, 0.0f };
+            p_BroadcastAnalog(*p_gpBase, 1 /* eAnalogType_Move */, moveVec);
+        }
+    }
 }
 
 static void d_CamUpdateMatrices(void* camera) {
@@ -1836,8 +1853,10 @@ static void InstallEngineHooks() {
             (void*)d_CamSetYaw, (void**)&o_CamSetYaw);
     install("_ZN3hpl7cCamera14UpdateMatricesEv",
             (void*)d_CamUpdateMatrices, (void**)&o_CamUpdateMatrices);
-    p_PlayerAnalog = (PFN_PlayerAnalog)dlsym(
-        RTLD_DEFAULT, "_ZN10cLuxPlayer13OnAnalogInputEiRKN3hpl8cVector3IfEE");
+    p_BroadcastAnalog = (PFN_BroadcastAnalog)dlsym(
+        RTLD_DEFAULT, "_ZN8cLuxBase20BroadcastInputAnalogEiRKN3hpl8cVector3IfEE");
+    install("_ZN16cLuxInputHandler6UpdateEf",
+            (void*)d_InputHandlerUpdate, (void**)&o_InputHandlerUpdate);
 
     if (const char* ha = getenv("HPL3VR_HAND_AIM")) {
         g_handAimEnabled = (std::atoi(ha) != 0);
@@ -2014,6 +2033,8 @@ static void UpdateControllerInput() {
 
     const bool gameplay = g_gameplayMode.load();
     if (!gameplay) {
+        g_moveAnalogX.store(0.0f, std::memory_order_relaxed);
+        g_moveAnalogY.store(0.0f, std::memory_order_relaxed);
         // Release movement & terminal arrow keys if we just entered menu.
         syncKey(g_ctrlPrev.w, false, SDL_SCANCODE_W, SDLK_w);
         syncKey(g_ctrlPrev.s, false, SDL_SCANCODE_S, SDLK_s);
@@ -2141,22 +2162,18 @@ static void UpdateControllerInput() {
                 locY = s * inX + c * inY;
             }
         }
-        bool analogDispatched = false;
-        void* playerObj = g_playerObj;
-        if (!playerObj && p_gpBase && *p_gpBase) {
-            playerObj = *(void**)((uint8_t*)(*p_gpBase) + 0x120);
+        const bool analogReady = (o_InputHandlerUpdate != nullptr && p_BroadcastAnalog != nullptr);
+        if (!inTerminal && analogReady) {
+            g_moveAnalogX.store(locX, std::memory_order_relaxed);
+            g_moveAnalogY.store(locY, std::memory_order_relaxed);
+        } else {
+            g_moveAnalogX.store(0.0f, std::memory_order_relaxed);
+            g_moveAnalogY.store(0.0f, std::memory_order_relaxed);
         }
-        if (!inTerminal && playerObj && p_PlayerAnalog) {
-            analogDispatched = true;
-            if (std::fabs(locX) > 0.01f || std::fabs(locY) > 0.01f) {
-                const float moveVec[3] = { locX, locY, 0.0f };
-                p_PlayerAnalog(playerObj, 1 /* eAnalogType_Move */, moveVec);
-            }
-        }
-        syncKey(g_ctrlPrev.w, !inTerminal && !analogDispatched && locY >  0.30f, SDL_SCANCODE_W, SDLK_w);
-        syncKey(g_ctrlPrev.s, !inTerminal && !analogDispatched && locY < -0.30f, SDL_SCANCODE_S, SDLK_s);
-        syncKey(g_ctrlPrev.a, !inTerminal && !analogDispatched && locX < -0.30f, SDL_SCANCODE_A, SDLK_a);
-        syncKey(g_ctrlPrev.d, !inTerminal && !analogDispatched && locX >  0.30f, SDL_SCANCODE_D, SDLK_d);
+        syncKey(g_ctrlPrev.w, !inTerminal && !analogReady && locY >  0.30f, SDL_SCANCODE_W, SDLK_w);
+        syncKey(g_ctrlPrev.s, !inTerminal && !analogReady && locY < -0.30f, SDL_SCANCODE_S, SDLK_s);
+        syncKey(g_ctrlPrev.a, !inTerminal && !analogReady && locX < -0.30f, SDL_SCANCODE_A, SDLK_a);
+        syncKey(g_ctrlPrev.d, !inTerminal && !analogReady && locX >  0.30f, SDL_SCANCODE_D, SDLK_d);
         syncKey(g_ctrlPrev.up,    inTerminal && in.moveY >  0.35f, SDL_SCANCODE_UP,    SDLK_UP);
         syncKey(g_ctrlPrev.down,  inTerminal && in.moveY < -0.35f, SDL_SCANCODE_DOWN,  SDLK_DOWN);
         syncKey(g_ctrlPrev.left,  inTerminal && in.moveX < -0.35f, SDL_SCANCODE_LEFT,  SDLK_LEFT);
