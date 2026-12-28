@@ -69,6 +69,8 @@ using PFN_NewtonBodyGetMatrix     = void (*)(const void* body, float* mtx);
 using PFN_NewtonBodyGetMassMatrix = void (*)(const void* body, float* mass, float* ix, float* iy, float* iz);
 using PFN_NewtonBodyGetAABB       = void (*)(const void* body, float* p0, float* p1);
 using PFN_NewtonBodyGetFirstJoint = void* (*)(const void* body);
+using PFN_NewtonBodyGetNextJoint  = void* (*)(const void* body, const void* joint);
+using PFN_NewtonJointGetBody      = const void* (*)(const void* joint);
 
 static PFN_NewtonBodyAddForce      o_AddForce      = nullptr;
 static PFN_NewtonBodyAddTorque     o_AddTorque     = nullptr;
@@ -78,6 +80,9 @@ static PFN_NewtonBodyGetMatrix     p_GetMatrix     = nullptr;
 static PFN_NewtonBodyGetMassMatrix p_GetMass       = nullptr;
 static PFN_NewtonBodyGetAABB       p_GetAABB       = nullptr;
 static PFN_NewtonBodyGetFirstJoint p_GetFirstJoint = nullptr;
+static PFN_NewtonBodyGetNextJoint  p_GetNextJoint  = nullptr;
+static PFN_NewtonJointGetBody      p_JointGetBody0 = nullptr;
+static PFN_NewtonJointGetBody      p_JointGetBody1 = nullptr;
 
 static LogFn g_log = nullptr;
 static std::atomic<bool> g_enabled{false};
@@ -97,6 +102,53 @@ static Candidate   g_cands[16];
 
 static std::atomic<const void*> g_heldBody{nullptr};
 static std::atomic<int>         g_heldSawForce{0};
+// Connected dynamic sibling bodies (loose multi-body props, e.g. crate+lid, no static world anchor).
+static std::mutex               g_assemblyMutex;
+static const void*              g_assemblyBodies[16] = {};
+static int                      g_assemblyCount = 0;
+
+static bool CollectLooseAssembly(const void* root, const void* out[16], int* outCount) {
+    if (!root || !p_GetMass) return false;
+    float m = 0, ix = 0, iy = 0, iz = 0;
+    p_GetMass(root, &m, &ix, &iy, &iz);
+    if (m <= 0.001f) return false;
+    out[0] = root;
+    int n = 1;
+    if (!p_GetFirstJoint) { *outCount = n; return true; }
+    void* fj = p_GetFirstJoint(root);
+    if (!fj) { *outCount = n; return true; }
+    if (!p_GetNextJoint || !p_JointGetBody0 || !p_JointGetBody1) return false;
+
+    for (int qi = 0; qi < n; ++qi) {
+        const void* cur = out[qi];
+        for (void* j = p_GetFirstJoint(cur); j; j = p_GetNextJoint(cur, j)) {
+            const void* b0 = p_JointGetBody0(j);
+            const void* b1 = p_JointGetBody1(j);
+            const void* other = (b0 == cur) ? b1 : b0;
+            if (!other) return false; // anchored to static world (door/drawer/lever/wheel)
+            float om = 0, oix = 0, oiy = 0, oiz = 0;
+            p_GetMass(other, &om, &oix, &oiy, &oiz);
+            if (om <= 0.001f) return false; // anchored to static body
+            bool seen = false;
+            for (int k = 0; k < n; ++k) if (out[k] == other) { seen = true; break; }
+            if (!seen) {
+                if (n >= 16) return false;
+                out[n++] = other;
+            }
+        }
+    }
+    *outCount = n;
+    return true;
+}
+
+static bool IsAssemblySibling(const void* body) {
+    if (g_assemblyCount <= 1) return false;
+    std::lock_guard<std::mutex> lk(g_assemblyMutex);
+    for (int i = 1; i < g_assemblyCount; ++i) {
+        if (g_assemblyBodies[i] == body) return true;
+    }
+    return false;
+}
 static double                   g_heldQuietSince = 0.0;
 static float                    g_wantVel[3] = {0.0f, 0.0f, 0.0f};
 static std::atomic<bool>        g_wantVelValid{false};
@@ -155,8 +207,11 @@ static void d_AddForce(const void* body, const float* f) {
         const void* held = g_heldBody.load(std::memory_order_acquire);
 
         if (!held && g_grabHeld.load(std::memory_order_relaxed) && horiz > kMinHorizForce) {
-            // Never latch mechanically jointed bodies (drawers, doors, levers, wheels).
-            if (!p_GetFirstJoint || p_GetFirstJoint(body) == nullptr) {
+            // Allow single loose bodies AND loose multi-body assemblies (zero static-world anchors),
+            // while never latching mechanically anchored joints (drawers, doors, levers, wheels).
+            const void* tmp[16];
+            int cnt = 0;
+            if (CollectLooseAssembly(body, tmp, &cnt)) {
                 NoteCandidate(body, horiz);
             }
         }
@@ -168,6 +223,11 @@ static void d_AddForce(const void* body, const float* f) {
             p_GetMass(body, &mass, &ix, &iy, &iz);
             alignas(16) float grav[4] = { 0.0f, -9.81f * mass, 0.0f, 0.0f };
             o_AddForce(body, grav);
+            return;
+        }
+        if (held && IsAssemblySibling(body)) {
+            // Neutralize gravity on connected dynamic siblings of a held multi-body assembly
+            // (matching source/multibody_t.inc shared gravity support).
             return;
         }
     }
@@ -232,6 +292,9 @@ bool InstallHooks(LogFn logFn) {
     p_GetAABB       = (PFN_NewtonBodyGetAABB)resolve("NewtonBodyGetAABB");
     p_SetOmega      = (PFN_NewtonBodySetOmega)resolve("NewtonBodySetOmega");
     p_GetFirstJoint = (PFN_NewtonBodyGetFirstJoint)resolve("NewtonBodyGetFirstJoint");
+    p_GetNextJoint  = (PFN_NewtonBodyGetNextJoint)resolve("NewtonBodyGetNextJoint");
+    p_JointGetBody0 = (PFN_NewtonJointGetBody)resolve("NewtonJointGetBody0");
+    p_JointGetBody1 = (PFN_NewtonJointGetBody)resolve("NewtonJointGetBody1");
 
     void* addF = resolve("NewtonBodyAddForce");
     void* addT = resolve("NewtonBodyAddTorque");
@@ -271,6 +334,7 @@ void SetEnabled(bool enabled) {
         g_prevHandValid = false;
         g_twoHandActive = false;
         g_activeAuthoredGrip = nullptr;
+        { std::lock_guard<std::mutex> lk(g_assemblyMutex); g_assemblyCount = 0; }
     }
     g_enabled.store(enabled, std::memory_order_release);
 }
@@ -284,6 +348,7 @@ void SetGrabStateActive(bool active) {
         g_prevHandValid = false;
         g_twoHandActive = false;
         g_activeAuthoredGrip = nullptr;
+        { std::lock_guard<std::mutex> lk(g_assemblyMutex); g_assemblyCount = 0; }
         if (held && g_log) g_log("VR physics: released held body %p (left Grab state)", held);
         std::lock_guard<std::mutex> lk(g_candMutex);
         for (int i = 0; i < 16; ++i) g_cands[i] = {};
@@ -366,6 +431,10 @@ int Tick(const bool handValid[2],
             g_primaryHand = (grabHeld[1] && handValid[1]) ? 1 : (handValid[0] ? 0 : 1);
             g_twoHandActive = false;
             g_heldBody.store(latchBody, std::memory_order_release);
+            {
+                std::lock_guard<std::mutex> lk(g_assemblyMutex);
+                if (!CollectLooseAssembly(latchBody, g_assemblyBodies, &g_assemblyCount)) g_assemblyCount = 0;
+            }
             g_heldSawForce.store(1, std::memory_order_release);
             g_heldQuietSince = now;
             g_latchTime = now;
@@ -407,6 +476,7 @@ int Tick(const bool handValid[2],
             g_prevHandValid = false;
             g_twoHandActive = false;
             g_activeAuthoredGrip = nullptr;
+            { std::lock_guard<std::mutex> lk(g_assemblyMutex); g_assemblyCount = 0; }
             return latchedMask;
         }
     }
