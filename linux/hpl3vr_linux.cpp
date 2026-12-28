@@ -1,6 +1,7 @@
 #include "inline_hook.h"
 #include "vr_comfort.h"
 #include "vr_hands.h"
+#include "vr_hud.h"
 #include "vr_mirror.h"
 #include "vr_physics.h"
 #include "vr_smaa.h"
@@ -856,13 +857,17 @@ static void d_LoadResDirs(void* resources, const void* fileStr, bool addMain, bo
         "script/effects/Effect_VideoDistortion.hps",
         "script/helpers/helper_native_gamepad.hps",
         "script/helpers/helper_imgui.hps",
+        "script/helpers/helper_vr_guidance_hr.hps",
         "script/helpers/helper_vr_roomscale_hr.hps",
         "script/modules/GameOverHandler.hps",
+        "script/modules/HintHandler.hps",
         "script/modules/MenuHandler.hps",
         "script/modules/PlayerHandsHandler.hps",
         "script/player/MoveState_Normal.hps",
         "script/player/Player.hps",
         "script/player/PlayerState_Interact.hps",
+        "entities/soma_vr/guidance/guide.dds",
+        "entities/soma_vr/guidance/guide.mat",
         "graphics/soma_vr/welcome_body.png",
     };
     int added = 0;
@@ -1196,6 +1201,14 @@ static bool d_RunGlobalFunc(void* script, const void* objStr, const void* clsStr
                     }
                     return true;
                 }
+                if (std::strcmp(cls, "S") == 0 && fn[0]) {
+                    if (!g_inMenuStartupPublish) {
+                        float d = std::strchr(fn, '.') ? std::strtof(fn, nullptr)
+                                                       : (0.75f + 0.05f * (float)std::atoi(fn));
+                        vrhud::SetSubtitleDistance(d);
+                    }
+                    return true;
+                }
                 if (std::strcmp(cls, "MIRROR") == 0 && fn[0]) {
                     if (!g_inMenuStartupPublish) g_cfg.desktopMirror = (fn[0] != '0');
                     return true;
@@ -1249,6 +1262,42 @@ static bool d_RunGlobalFunc(void* script, const void* objStr, const void* clsStr
                     Log("VRHAND token '%c' -> story hand family updated", fn[0]);
                 }
                 return true;
+            }
+            if (std::strcmp(obj, "VRHINT") == 0 && fn[0]) {
+                if (std::strcmp(fn, "P") == 0) {
+                    vrhud::PrepareHintSurface();
+                    return true;
+                }
+                const bool live = g_xrOk && g_xr.Ready() && g_gameplayMode.load() &&
+                                  !g_pausedInGame && !g_scriptHideHands.load(std::memory_order_acquire);
+                if (std::strcmp(fn, "LIVE") == 0) return live;
+                int id = (cls[0] >= '0' && cls[0] <= '9') ? std::atoi(cls) : -1;
+                if (id < 0 || id >= 27) return false;
+                const uint32_t curF = (uint32_t)g_stereoFrames.load(std::memory_order_relaxed);
+                if (live && std::strcmp(fn, "N") == 0) { vrhud::MarkHintNear(id, curF); return true; }
+                if (std::strcmp(fn, "DONE") == 0)      return vrhud::ConsumeHintDone(id);
+                if (live && std::strcmp(fn, "NEAR") == 0) {
+                    return vrhud::IsHintNear(id, curF, g_playerState.load(std::memory_order_relaxed),
+                                             vrphys::IsHolding());
+                }
+                return false;
+            }
+            if (std::strcmp(obj, "VRGUIDE") == 0 && fn[0]) {
+                const bool live = g_xrOk && g_xr.Ready() && g_gameplayMode.load() &&
+                                  !g_pausedInGame && !g_scriptHideHands.load(std::memory_order_acquire);
+                if (!live) return false;
+                if (std::strcmp(fn, "ACTIVE") == 0) return true;
+                if (std::strcmp(fn, "SCALE") == 0 && script && p_ScriptSetGlobalRet) {
+                    char vbuf[64];
+                    std::snprintf(vbuf, sizeof(vbuf), "%.6f %.6f %.6f", g_worldScale, g_worldScale, g_worldScale);
+                    CowStringBuf<char, 64> retStr(vbuf);
+                    p_ScriptSetGlobalRet(script, retStr.stdStrPtr());
+                    return true;
+                }
+                return false;
+            }
+            if (std::strcmp(obj, "VRGUIDEH") == 0) {
+                return false;
             }
             if (std::strcmp(obj, "VRSCENE") == 0 && fn[0]) {
                 g_scriptHideHands.store(fn[0] == 'H', std::memory_order_release);
@@ -1596,6 +1645,8 @@ static void SetGameplayMode(bool rel, const char* reason, bool resetOrigin) {
         vrphys::SetEnabled(rel);
         if (!rel) {
             g_menuQuadAnchored = false;
+            vrhud::UpdateFrame(false, nullptr, g_worldScale, 0, g_recenterEpoch);
+            if (!g_pausedInGame) vrhud::ResetWorldRefs();
             std::lock_guard<std::mutex> lk(g_aimMutex);
             g_handAimValid = false;
         } else if (resetOrigin) {
@@ -1915,6 +1966,10 @@ static void d_RenderViewport(void* scene, void* viewport, float frameTime, uint3
 
         UpdateAudioHeadFrame(viewBasePos, baseYaw, rotMode == 1 ? oRotMtx : nullptr,
                              g_xr.View(0), g_xr.View(1));
+        if (g_hmdCamMatrixValid) {
+            vrhud::UpdateFrame(g_gameplayMode.load(), g_hmdCamMatrix, g_worldScale,
+                               (uint32_t)g_stereoFrames.load(std::memory_order_relaxed), g_recenterEpoch);
+        }
         if (g_xrOriginSet) {
             const xrs::InputState& in = g_xr.Input();
             const bool haveAim = in.aimValid[1] || in.handValid[1];
@@ -2257,6 +2312,7 @@ static void InstallEngineHooks() {
     p_MeshIsVisible     = (PFN_MeshIsVisible)dlsym(RTLD_DEFAULT, "_ZN3hpl11cMeshEntity9IsVisibleEv");
     p_GetLightLevel     = (PFN_GetLightLevel)dlsym(RTLD_DEFAULT, "_ZN18cGlobalScriptFuncs18GetLightLevelAtPosERKN3hpl8cVector3IfEEPNS0_6iLightEf");
     vrphys::InstallHooks(Log);
+    vrhud::InstallHooks(Log);
 
     if (const char* am = getenv("HPL3VR_AUDIO_MODE")) {
         g_audioMode = std::atoi(am);
