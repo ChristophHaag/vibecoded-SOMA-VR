@@ -1,0 +1,63 @@
+#pragma once
+
+#include <cstdint>
+
+namespace vrinteract {
+
+using LogFn = void (*)(const char*, ...);
+
+// Callbacks into hpl3vr_linux.cpp for presentation, haptics, and script return vectors.
+struct HostCallbacks {
+    void (*setFlatMode)(bool flat, const char* reason) = nullptr;
+    void (*pulseHaptic)(int hand, float amp, float durSec) = nullptr;
+    void (*releasePhysicsHold)() = nullptr;
+    void (*setScriptReturnVec3)(void* script, const float v[3]) = nullptr;
+    void (*onMapTransition)(bool entering) = nullptr;
+    bool (*isGameplayVR)() = nullptr;
+    bool (*isPaused)() = nullptr;
+    bool (*isCutsceneHidden)() = nullptr;
+    int  (*getPlayerState)() = nullptr;
+    float (*getWorldScale)() = nullptr;
+};
+
+// Install vtable GetMainBody() capture hooks and cLuxMap::OnEnter/OnLeave hooks.
+bool InstallHooks(const HostCallbacks& cb, LogFn logFn);
+
+// Per-frame physics/interaction tick with world-space hand palm/index poses.
+struct HandSample {
+    bool  valid = false;
+    float palmPos[3] = {};
+    float palmFwd[3] = {};
+    float tipPos[3]  = {}; // index fingertip estimate in world coords
+    float tipDir[3]  = {};
+    float trigger    = 0.0f;
+    float grip       = 0.0f;
+    float indexCurl  = 0.0f;
+    bool  holding    = false;
+};
+
+void Tick(const HandSample hands[2], const float headWorldPos[3], float dt);
+
+// Reset all map-scoped entity/body registrations on map leave or teardown.
+void ResetMapState(const char* reason);
+
+// True while a map transition is in progress.
+bool IsMapTransitioning();
+
+// Handle VR* tokens belonging to vr_interact; returns true if obj was handled
+// (with *outResult set to the script boolean return value).
+bool HandleToken(void* script, const char* obj, const char* cls, const char* fn, bool* outResult);
+
+// Expose captured body helper for other modules if needed.
+struct CapturedBody {
+    void* owner   = nullptr;
+    void* wrapper = nullptr;
+    const void* rawNewton = nullptr;
+};
+bool ConsumeCapturedBody(CapturedBody* out);
+void ArmBodyCapture(bool enable);
+
+// Access registered Aux Area forwarding parent for proximity interaction.
+void* FindAuxParentForBody(void* areaBodyWrapper);
+
+} // namespace vrinteract

@@ -2,6 +2,7 @@
 #include "vr_comfort.h"
 #include "vr_hands.h"
 #include "vr_hud.h"
+#include "vr_interact.h"
 #include "vr_mirror.h"
 #include "vr_physics.h"
 #include "vr_smaa.h"
@@ -859,6 +860,7 @@ static void d_LoadResDirs(void* resources, const void* fileStr, bool addMain, bo
         "core/shaders/hpsl/deferred_base_vtx.hpsl",
         "core/shaders/hpsl/game_edge_glow.hpsl",
         "script/agents/Agent_SwimBot.hps",
+        "script/areas/Area_InteractAux.hps",
         "script/base/InputHandler.hps",
         "script/custom_depth/agent_construct_theta.hps",
         "script/custom_depth/agent_flesher.hps",
@@ -876,8 +878,11 @@ static void d_LoadResDirs(void* resources, const void* fileStr, bool addMain, bo
         "script/helpers/helper_map.hps",
         "script/helpers/helper_native_gamepad.hps",
         "script/helpers/helper_player.hps",
+        "script/helpers/helper_vr_escape_hw.hps",
         "script/helpers/helper_vr_guidance_hr.hps",
         "script/helpers/helper_vr_roomscale_hr.hps",
+        "script/helpers/helper_vr_seat_hu.hps",
+        "script/helpers/helper_vr_traversal_hy.hps",
         "script/modules/DistortionEffectsHandler.hps",
         "script/modules/EyeTrackingHandler.hps",
         "script/modules/GameOverHandler.hps",
@@ -892,8 +897,13 @@ static void d_LoadResDirs(void* resources, const void* fileStr, bool addMain, bo
         "script/player/PlayerState_Interact.hps",
         "script/player/PlayerState_Interact_Push.hps",
         "script/player/PlayerState_InteractiveCameraAnimation.hps",
+        "script/props/Prop_Button.hps",
         "script/props/Prop_LevelDoor.hps",
         "script/props/Prop_Lever.hps",
+        "script/props/Prop_MovingButton.hps",
+        "script/props/Prop_PhysicsSlideDoor.hps",
+        "script/props/Prop_SwingDoor.hps",
+        "script/props/Prop_Tear.hps",
         "script/props/Prop_Wheel.hps",
         "entities/soma_vr/guidance/guide.dds",
         "entities/soma_vr/guidance/guide.mat",
@@ -903,6 +913,7 @@ static void d_LoadResDirs(void* resources, const void* fileStr, bool addMain, bo
         "entities/station/lab/flask/lab_env.dds",
         "entities/station/lab/testtube_rack/lab_env.dds",
         "entities/station/ornaments/water_bottle/lab_env.dds",
+        "entities/station/special/02_07_power_pump/02_07_power_pump_button.ent",
         "graphics/soma_vr/welcome_body.png",
     };
     int added = 0;
@@ -1282,6 +1293,10 @@ static bool d_RunGlobalFunc(void* script, const void* objStr, const void* clsStr
 
             if (std::strcmp(obj, "VRROOM") == 0 && fn[0]) {
                 return HandleRoomscaleToken(script, cls, fn);
+            }
+            {
+                bool handledRes = false;
+                if (vrinteract::HandleToken(script, obj, cls, fn, &handledRes)) return handledRes;
             }
             if (std::strcmp(obj, "VRAUDIO") == 0) {
                 if (std::strcmp(fn, "ACTIVE") == 0) return S26AudioStatus() > 0;
@@ -2297,6 +2312,31 @@ static void d_RenderViewport(void* scene, void* viewport, float frameTime, uint3
             vrphys::SetEnabled(true);
             int latchedMask = vrphys::Tick(gripValid, gripPos, gripRot, grabHeld);
 
+            // Feed live world-space hand palm + index-tip poses to vrinteract (rocker/button touch, etc.)
+            {
+                vrinteract::HandSample hs[2]{};
+                for (int h = 0; h < 2; ++h) {
+                    if (!gripValid[h]) continue;
+                    hs[h].valid = true;
+                    std::memcpy(hs[h].palmPos, gripPos[h], sizeof(hs[h].palmPos));
+                    // Forward vector = -Z column of row-major gripRot
+                    hs[h].palmFwd[0] = -gripRot[h][2];
+                    hs[h].palmFwd[1] = -gripRot[h][5];
+                    hs[h].palmFwd[2] = -gripRot[h][8];
+                    const float tipOff = 0.085f * g_worldScale;
+                    hs[h].tipPos[0] = gripPos[h][0] + hs[h].palmFwd[0] * tipOff;
+                    hs[h].tipPos[1] = gripPos[h][1] + hs[h].palmFwd[1] * tipOff;
+                    hs[h].tipPos[2] = gripPos[h][2] + hs[h].palmFwd[2] * tipOff;
+                    std::memcpy(hs[h].tipDir, hs[h].palmFwd, sizeof(hs[h].tipDir));
+                    hs[h].trigger   = (h == 0) ? in.triggerL : in.triggerR;
+                    hs[h].grip      = (h == 0) ? in.gripL    : in.gripR;
+                    hs[h].indexCurl = in.fingerValid[h] ? in.fingerCurl[h][1] : hs[h].trigger;
+                    hs[h].holding   = vrphys::IsHolding();
+                }
+                const float headW[3] = { g_hmdCamMatrix[3], g_hmdCamMatrix[7], g_hmdCamMatrix[11] };
+                vrinteract::Tick(hs, headW, pullDt);
+            }
+
             // Sample real SOMA scene lighting at each tracked hand for natural shading.
             if (p_GetLightLevel) {
                 for (int h = 0; h < 2; ++h) {
@@ -2605,6 +2645,35 @@ static void InstallEngineHooks() {
     p_AddEdgeGlow       = (PFN_AddEdgeGlow)dlsym(RTLD_DEFAULT, "_ZN17cLuxEffectHandler17AddEdgeGlowObjectEP10iLuxEntityRKN3hpl6cColorEfff");
     vrphys::InstallHooks(Log);
     vrhud::InstallHooks(Log);
+    {
+        vrinteract::HostCallbacks cb{};
+        cb.setFlatMode = [](bool flat, const char* reason) {
+            SetGameplayMode(!flat, reason ? reason : "vrinteract", !flat);
+        };
+        cb.pulseHaptic = [](int hand, float amp, float durSec) {
+            if (g_xrOk && g_xr.Ready()) g_xr.PulseHaptic(hand, amp, durSec);
+        };
+        cb.releasePhysicsHold = []() {
+            vrphys::SetGrabStateActive(false);
+        };
+        cb.setScriptReturnVec3 = [](void* script, const float v[3]) {
+            SetScriptReturnVec3(script, v);
+        };
+        cb.onMapTransition = [](bool entering) {
+            if (!entering) {
+                g_outlineEntity = nullptr;
+                vrhud::ResetWorldRefs();
+            } else {
+                g_handFamilyRefreshPending = true;
+            }
+        };
+        cb.isGameplayVR     = []() -> bool { return g_xrOk && g_xr.Ready() && g_gameplayMode.load(); };
+        cb.isPaused         = []() -> bool { return g_pausedInGame; };
+        cb.isCutsceneHidden = []() -> bool { return g_scriptHideHands.load(std::memory_order_acquire); };
+        cb.getPlayerState   = []() -> int  { return g_playerState.load(std::memory_order_relaxed); };
+        cb.getWorldScale    = []() -> float { return g_worldScale; };
+        vrinteract::InstallHooks(cb, Log);
+    }
 
     if (const char* am = getenv("HPL3VR_AUDIO_MODE")) {
         g_audioMode = std::atoi(am);
