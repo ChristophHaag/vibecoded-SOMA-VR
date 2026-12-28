@@ -813,6 +813,7 @@ static void d_LoadResDirs(void* resources, const void* fileStr, bool addMain, bo
         "script/helpers/helper_imgui.hps",
         "script/modules/MenuHandler.hps",
         "script/modules/PlayerHandsHandler.hps",
+        "script/player/PlayerState_Interact.hps",
         "graphics/soma_vr/welcome_body.png",
     };
     int added = 0;
