@@ -120,6 +120,8 @@ static void ParseIniFile(const char* path, Settings& s, void (*logFn)(const char
             s.smaa = (std::atoi(val) != 0); ++count;
         } else if (std::strcmp(p, "DesktopMirror") == 0) {
             s.desktopMirror = (std::atoi(val) != 0); ++count;
+        } else if (std::strcmp(p, "TextureBudget") == 0 || std::strcmp(p, "TextureBudgetBoost") == 0) {
+            s.textureBudget = (std::atoi(val) != 0); ++count;
         } else if (std::strcmp(p, "SimRate") == 0 || std::strcmp(p, "SimulationRate") == 0) {
             int v = std::atoi(val);
             if (v == 60 || v == 120) { s.simRate = v; ++count; }
@@ -184,6 +186,9 @@ void LoadSettings(Settings& out, void (*logFn)(const char*, ...)) {
     }
     if (const char* v = getenv("HPL3VR_DESKTOP_MIRROR")) {
         out.desktopMirror = (std::atoi(v) != 0);
+    }
+    if (const char* v = getenv("HPL3VR_TEXTURE_BUDGET")) {
+        out.textureBudget = (std::atoi(v) != 0);
     }
     // Check Windows-compatible hpl3vr_simulation_rate.txt opt-in before HPL3VR_SIM_RATE env override.
     if (FILE* sf = fopen("hpl3vr_simulation_rate.txt", "rb")) {

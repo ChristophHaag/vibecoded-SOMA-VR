@@ -1,6 +1,7 @@
 #include "inline_hook.h"
 #include "vr_comfort.h"
 #include "vr_hands.h"
+#include "vr_mirror.h"
 #include "vr_physics.h"
 #include "vr_smaa.h"
 #include "xr_session.h"
@@ -422,14 +423,35 @@ static void CompositeMirror() {
     if (!ResolveGlFns() || !g_eyeFbo[0] || g_capturedMask != 3) return;
     if (g_fullW <= 0 || g_fullH <= 0) return;
 
+    p_glBindFramebuffer(GL_DRAW_FRAMEBUFFER_, 0);
+    glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
+    glClear(GL_COLOR_BUFFER_BIT);
+
+    if (g_xrOk && g_xr.Ready() && g_eyeTex[0] && g_eyeTex[1] &&
+        g_xr.View(0).valid && g_xr.View(1).valid) {
+        float bounds[2][4];
+        bool ok = true;
+        for (int e = 0; e < 2; ++e) {
+            const XrFovf& f = g_xr.View(e).fov;
+            bounds[e][0] = std::tan(f.angleLeft);
+            bounds[e][1] = std::tan(f.angleDown);
+            bounds[e][2] = std::tan(f.angleRight);
+            bounds[e][3] = std::tan(f.angleUp);
+            for (int k = 0; k < 4; ++k) if (!std::isfinite(bounds[e][k])) ok = false;
+        }
+        if (ok && vrmirror::DrawCombined(g_eyeTex[0], g_eyeTex[1],
+                                         bounds[0], bounds[1],
+                                         g_fullW, g_fullH, Log)) {
+            p_glBindFramebuffer(GL_FRAMEBUFFER_, 0);
+            return;
+        }
+    }
+
     float srcA = (float)g_eyeW / (float)g_eyeH;
     int dw = g_fullW, dh = (int)(g_fullW / srcA);
     if (dh > g_fullH) { dh = g_fullH; dw = (int)(g_fullH * srcA); }
     int dx = (g_fullW - dw) / 2, dy = (g_fullH - dh) / 2;
 
-    p_glBindFramebuffer(GL_DRAW_FRAMEBUFFER_, 0);
-    glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
-    glClear(GL_COLOR_BUFFER_BIT);
     p_glBindFramebuffer(GL_READ_FRAMEBUFFER_, g_eyeFbo[0]);
     p_glBlitFramebuffer(0, 0, g_eyeW, g_eyeH, dx, dy, dx + dw, dy + dh,
                         GL_COLOR_BUFFER_BIT, GL_LINEAR);
@@ -878,6 +900,29 @@ static void d_SetCameraPosAdd(void* player, int type, const float* pos) {
 extern "C" int S26AudioStatus(void);
 static int g_audioMode = 2; // 0=off, 1=HMD listener, 2=HMD listener + Steam Audio HRTF
 
+static uint64_t* p_texGpuBudget = nullptr;
+static bool      g_texBudgetOwned = false;
+
+static void ApplyTextureBudgetPolicy(bool enable) {
+    if (!p_texGpuBudget) {
+        p_texGpuBudget = (uint64_t*)dlsym(RTLD_DEFAULT, "_ZN3hpl15cTextureManager22mlStreamGpuMemoryLimitE");
+    }
+    if (!p_texGpuBudget) return;
+    if (enable) {
+        if (*p_texGpuBudget == 0x40000000ULL) {
+            *p_texGpuBudget = 0x60000000ULL;
+            g_texBudgetOwned = true;
+            Log("Texture Budget Boost: mlStreamGpuMemoryLimit 1024 -> 1536 MiB");
+        }
+    } else if (g_texBudgetOwned) {
+        if (*p_texGpuBudget == 0x60000000ULL) {
+            *p_texGpuBudget = 0x40000000ULL;
+            Log("Texture Budget Boost: restored mlStreamGpuMemoryLimit -> 1024 MiB");
+        }
+        g_texBudgetOwned = false;
+    }
+}
+
 static void SetGameplayMode(bool rel, const char* reason, bool resetOrigin);
 
 static bool d_RunGlobalFunc(void* script, const void* objStr, const void* clsStr, const void* fnStr) {
@@ -964,6 +1009,13 @@ static bool d_RunGlobalFunc(void* script, const void* objStr, const void* clsStr
                 }
                 if (std::strcmp(cls, "MIRROR") == 0 && fn[0]) {
                     if (!g_inMenuStartupPublish) g_cfg.desktopMirror = (fn[0] != '0');
+                    return true;
+                }
+                if (std::strcmp(cls, "TB") == 0 && fn[0]) {
+                    if (!g_inMenuStartupPublish) {
+                        g_cfg.textureBudget = (fn[0] != '0');
+                        ApplyTextureBudgetPolicy(g_cfg.textureBudget);
+                    }
                     return true;
                 }
                 if (std::strcmp(cls, "INTERACT") == 0 && fn[0]) {
@@ -2596,6 +2648,7 @@ static void OnLoad() {
     Log("XR_RUNTIME_JSON=%s", rt ? rt : "(unset)");
 
     InstallEngineHooks();
+    if (g_cfg.textureBudget) ApplyTextureBudgetPolicy(true);
 }
 
 __attribute__((destructor))

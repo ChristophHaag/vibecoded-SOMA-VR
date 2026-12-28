@@ -14,7 +14,8 @@ struct Settings {
     bool  hideShake        = true;  // suppress camera bob (1) & shake (2) in VR
     bool  hideDistortion   = false; // suppress chromatic aberration / video distortion / image trail
     bool  smaa             = true;  // SMAA 1x HIGH per-eye anti-aliasing (shared source/smaa_shader_iu.inc)
-    bool  desktopMirror    = true;  // copy left eye to desktop window during stereo gameplay
+    bool  desktopMirror    = true;  // combined binocular desktop mirror during stereo gameplay
+    bool  textureBudget    = false; // Texture Budget Boost: 1024 -> 1536 MiB (VRCOMFORT/TB)
     int   simRate          = 60;    // 60 (native) or 120 (experimental 120 Hz logic/physics)
     int   audioMode        = 2;     // 0=off, 1=HMD listener, 2=binaural HRTF
     bool  handAim          = true;  // right-hand 3D laser aiming
