@@ -186,6 +186,23 @@ static bool  g_terminalLaserEnabled = true;
 static bool  g_doubleTapSprint = false;
 static bool  g_remoteGrabEnabled = false;
 static float g_remoteRangeM = 2.0f;
+static std::atomic<int> g_inputMode{0};       // 0=VR controllers, 1=KB/Mouse, 2=Gamepad (VRINPUT/MODE)
+static std::atomic<int> g_grabSwapMask{0};    // bit0=L trigger<->grip, bit1=R trigger<->grip (VRCOMFORT/G)
+static uint8_t g_grabSwapApplied[2] = {0, 0};
+
+// Windows analog_bindings_q.inc: commit Trigger<->Grip swap only at neutral release (<0.05).
+static void ApplyGrabSwap(float& trigL, float& gripL, float& trigR, float& gripR) {
+    const int req = g_grabSwapMask.load(std::memory_order_acquire);
+    float* t[2] = { &trigL, &trigR };
+    float* g[2] = { &gripL, &gripR };
+    for (int h = 0; h < 2; ++h) {
+        const uint8_t want = (uint8_t)((req >> h) & 1);
+        if (want != g_grabSwapApplied[h] && *t[h] < 0.05f && *g[h] < 0.05f && !vrphys::GetHeldBody(h)) {
+            g_grabSwapApplied[h] = want;
+        }
+        if (g_grabSwapApplied[h]) std::swap(*t[h], *g[h]);
+    }
+}
 static void* g_outlineEntity = nullptr;
 static uint64_t g_outlineFrame = 0;
 static std::atomic<bool> g_deathActive{false};
@@ -1315,11 +1332,12 @@ static bool g_bindWaitRelease = false;
 static int  g_bindPropRole = -1;
 static int  g_bindPropSrc  = -1;
 static bool g_bindChanged  = false;
+static bool g_bindSuppress = false;
 static bool g_bindRole6Touched = false;
 
-static void BindSwapRole(int role, int src) {
+static void BindSwapRole(int role, int src, bool userExplicit = true) {
     if (role < 0 || role >= 7 || src < 0 || src > 14) return;
-    if (role == 6) g_bindRole6Touched = true;
+    if (role == 6 && (userExplicit || src != 14)) g_bindRole6Touched = true;
     int prev = g_bindMap[role];
     if (prev == src) return;
     if (src < 14) {
@@ -1331,7 +1349,10 @@ static void BindSwapRole(int role, int src) {
         }
     }
     g_bindMap[role] = src;
-    g_bindChanged = true;
+    if (userExplicit) {
+        g_bindChanged = true;
+        g_bindSuppress = true;
+    }
 }
 
 // Optional OpenXR Eye Gaze bridge state (matching source/eye_bridge_s.inc).
@@ -1451,21 +1472,19 @@ static bool d_RunGlobalFunc(void* script, const void* objStr, const void* clsStr
             }
             if (std::strcmp(obj, "VRCOMFORT") == 0) {
                 if (std::strcmp(cls, "T") == 0 && fn[0] >= '0' && fn[0] <= '3') {
-                    if (!g_inMenuStartupPublish) g_turnMode = fn[0] - '0';
+                    g_turnMode = fn[0] - '0';
                     return true;
                 }
                 if (std::strcmp(cls, "V") == 0 && fn[0] >= '0' && fn[0] <= '3') {
-                    if (!g_inMenuStartupPublish) g_cfg.vignetteMode = fn[0] - '0';
+                    g_cfg.vignetteMode = fn[0] - '0';
                     return true;
                 }
                 if (std::strcmp(cls, "M") == 0 && fn[0]) {
-                    if (!g_inMenuStartupPublish) {
-                        if      (fn[0] == 'B' || fn[0] == '3') g_cfg.moveMode = 3; // body-relative
-                        else if (fn[0] == 'L' || fn[0] == '1') g_cfg.moveMode = 1; // left-hand
-                        else if (fn[0] == 'R' || fn[0] == '2') g_cfg.moveMode = 2; // right-hand
-                        else if (fn[0] == 'W' || fn[0] == '4') { g_cfg.moveMode = 4; g_waistCalibrated = false; } // hip tracker
-                        else                                   g_cfg.moveMode = 0; // head-relative
-                    }
+                    if      (fn[0] == 'B' || fn[0] == '3') g_cfg.moveMode = 3; // body-relative
+                    else if (fn[0] == 'L' || fn[0] == '1') g_cfg.moveMode = 1; // left-hand
+                    else if (fn[0] == 'R' || fn[0] == '2') g_cfg.moveMode = 2; // right-hand
+                    else if (fn[0] == 'W' || fn[0] == '4') { g_cfg.moveMode = 4; g_waistCalibrated = false; } // hip tracker
+                    else                                   g_cfg.moveMode = 0; // head-relative
                     return true;
                 }
                 if (std::strcmp(cls, "FTRESET") == 0 && fn[0]) {
@@ -1482,38 +1501,39 @@ static bool d_RunGlobalFunc(void* script, const void* objStr, const void* clsStr
                     return false;
                 }
                 if (std::strcmp(cls, "A") == 0 && fn[0]) {
-                    if (!g_inMenuStartupPublish) g_swapMoveHand = (fn[0] == '1');
+                    g_swapMoveHand = (fn[0] == '1');
+                    return true;
+                }
+                if (std::strcmp(cls, "G") == 0 && fn[0] >= '0' && fn[0] <= '3') {
+                    g_grabSwapMask.store(fn[0] - '0', std::memory_order_release);
                     return true;
                 }
                 if (std::strcmp(cls, "F") == 0 && fn[0]) {
-                    if (!g_inMenuStartupPublish) g_fingerTrackingEnabled = (fn[0] != '0');
+                    g_fingerTrackingEnabled = (fn[0] != '0');
                     return true;
                 }
                 if (std::strcmp(cls, "J") == 0 && fn[0]) {
-                    if (!g_inMenuStartupPublish) g_doubleTapSprint = (fn[0] != '0');
+                    g_doubleTapSprint = (fn[0] != '0');
                     return true;
                 }
                 if (std::strcmp(cls, "LASER") == 0 && fn[0]) {
-                    if (!g_inMenuStartupPublish) g_terminalLaserEnabled = (fn[0] != '0');
+                    g_terminalLaserEnabled = (fn[0] != '0');
                     return true;
                 }
                 if (std::strcmp(cls, "REMOTE") == 0 && fn[0]) {
-                    if (!g_inMenuStartupPublish) {
-                        g_remoteGrabEnabled = (fn[0] != '0');
-                        if (!g_remoteGrabEnabled) g_outlineEntity = nullptr;
-                    }
+                    g_remoteGrabEnabled = (fn[0] != '0');
+                    if (!g_remoteGrabEnabled) g_outlineEntity = nullptr;
                     return true;
                 }
                 if (std::strcmp(cls, "RRANGE") == 0 && fn[0]) {
-                    if (!g_inMenuStartupPublish && fn[0] >= '0' && fn[0] <= '4') {
+                    if (fn[0] >= '0' && fn[0] <= '4') {
                         g_remoteRangeM = 1.0f + 0.5f * (float)(fn[0] - '0');
                     }
                     return true;
                 }
                 if (std::strcmp(cls, "C") == 0 && fn[0]) {
                     if (fn[0] == 'R') { g_xrOriginSet = false; ++g_recenterEpoch; return true; }
-                    if (!g_inMenuStartupPublish && fn[0] >= '0' && fn[0] <= '2')
-                        g_cfg.physicalCrouch = (fn[0] == '2');
+                    if (fn[0] >= '0' && fn[0] <= '2') g_cfg.physicalCrouch = (fn[0] == '2');
                     return true;
                 }
                 if (std::strcmp(cls, "R") == 0 && fn[0] == 'C') {
@@ -1523,58 +1543,46 @@ static bool d_RunGlobalFunc(void* script, const void* objStr, const void* clsStr
                     return true;
                 }
                 if (std::strcmp(cls, "W") == 0 && fn[0]) {
-                    if (!g_inMenuStartupPublish) {
-                        // MenuHandler sends integer slider index 0..30 (50%..200% in 5% steps).
-                        float s = std::strchr(fn, '.') ? std::strtof(fn, nullptr)
-                                                       : (0.50f + 0.05f * (float)std::atoi(fn));
-                        if (s >= 0.5f && s <= 2.0f) g_worldScale = s;
-                    }
+                    float s = std::strchr(fn, '.') ? std::strtof(fn, nullptr)
+                                                   : (0.50f + 0.05f * (float)std::atoi(fn));
+                    if (s >= 0.5f && s <= 2.0f) g_worldScale = s;
                     return true;
                 }
                 if (std::strcmp(cls, "D") == 0 && fn[0]) {
-                    if (!g_inMenuStartupPublish) {
-                        // MenuHandler sends integer slider index 0..65 (0.75m..4.00m in 0.05m steps).
-                        float d = std::strchr(fn, '.') ? std::strtof(fn, nullptr)
-                                                       : (0.75f + 0.05f * (float)std::atoi(fn));
-                        g_menuQuadDist = std::max(0.75f, std::min(4.0f, d));
-                        g_menuQuadAnchored = false;
-                    }
+                    float d = std::strchr(fn, '.') ? std::strtof(fn, nullptr)
+                                                   : (0.75f + 0.05f * (float)std::atoi(fn));
+                    g_menuQuadDist = std::max(0.75f, std::min(4.0f, d));
+                    g_menuQuadAnchored = false;
                     return true;
                 }
                 if (std::strcmp(cls, "S") == 0 && fn[0]) {
-                    if (!g_inMenuStartupPublish) {
-                        float d = std::strchr(fn, '.') ? std::strtof(fn, nullptr)
-                                                       : (0.75f + 0.05f * (float)std::atoi(fn));
-                        vrhud::SetSubtitleDistance(d);
-                    }
+                    float d = std::strchr(fn, '.') ? std::strtof(fn, nullptr)
+                                                   : (0.75f + 0.05f * (float)std::atoi(fn));
+                    vrhud::SetSubtitleDistance(d);
                     return true;
                 }
                 if (std::strcmp(cls, "MIRROR") == 0 && fn[0]) {
-                    if (!g_inMenuStartupPublish) g_cfg.desktopMirror = (fn[0] != '0');
+                    g_cfg.desktopMirror = (fn[0] != '0');
                     return true;
                 }
                 if (std::strcmp(cls, "TB") == 0 && fn[0]) {
-                    if (!g_inMenuStartupPublish) {
-                        g_cfg.textureBudget = (fn[0] != '0');
-                        ApplyTextureBudgetPolicy(g_cfg.textureBudget);
-                    }
+                    g_cfg.textureBudget = (fn[0] != '0');
+                    ApplyTextureBudgetPolicy(g_cfg.textureBudget);
                     return true;
                 }
                 if (std::strcmp(cls, "INTERACT") == 0 && fn[0]) {
-                    if (!g_inMenuStartupPublish) g_handAimEnabled = (fn[0] != '0');
+                    g_handAimEnabled = (fn[0] != '0');
                     return true;
                 }
                 if (std::strcmp(cls, "SMAA") == 0 && fn[0]) {
                     if (std::strcmp(fn, "READY") == 0) return true;
-                    if (!g_inMenuStartupPublish) {
-                        if (std::strcmp(fn, "ARM") == 0)         g_cfg.smaa = true;
-                        else if (std::strcmp(fn, "DISARM") == 0) g_cfg.smaa = false;
-                        else                                     g_cfg.smaa = (fn[0] != '0');
-                    }
+                    if (std::strcmp(fn, "ARM") == 0)         g_cfg.smaa = true;
+                    else if (std::strcmp(fn, "DISARM") == 0) g_cfg.smaa = false;
+                    else                                     g_cfg.smaa = (fn[0] != '0');
                     return true;
                 }
                 if (std::strcmp(cls, "E") == 0 && fn[0]) {
-                    if (!g_inMenuStartupPublish) g_hideEffectMask = std::atoi(fn);
+                    g_hideEffectMask = std::atoi(fn);
                     return true;
                 }
                 return true;
@@ -1739,6 +1747,7 @@ static bool d_RunGlobalFunc(void* script, const void* objStr, const void* clsStr
                 }
                 if (std::strcmp(fn, "CANCEL") == 0) {
                     g_bindListenRole = -1; g_bindPropRole = -1; g_bindPropSrc = -1;
+                    g_bindSuppress = true;
                     return true;
                 }
                 if (std::strcmp(fn, "CHANGED") == 0) {
@@ -1750,11 +1759,12 @@ static bool d_RunGlobalFunc(void* script, const void* objStr, const void* clsStr
                     if (std::strcmp(fn, "BEGIN") == 0) {
                         g_bindListenRole = role; g_bindWaitRelease = true;
                         g_bindPropRole = -1; g_bindPropSrc = -1;
+                        g_bindSuppress = true;
                         return true;
                     }
                     if (std::strcmp(fn, "APPLY") == 0) {
                         if (g_bindPropRole == role && g_bindPropSrc >= 0 && g_bindPropSrc <= 14) {
-                            BindSwapRole(role, g_bindPropSrc);
+                            BindSwapRole(role, g_bindPropSrc, true);
                             g_bindListenRole = -1; g_bindPropRole = -1; g_bindPropSrc = -1;
                             return true;
                         }
@@ -1769,7 +1779,7 @@ static bool d_RunGlobalFunc(void* script, const void* objStr, const void* clsStr
                         return g_bindMap[role] == src;
                     }
                     if (fn[0] >= '0' && fn[0] <= '9') {
-                        if (!g_inMenuStartupPublish) BindSwapRole(role, std::atoi(fn));
+                        BindSwapRole(role, std::atoi(fn), !g_inMenuStartupPublish);
                         return true;
                     }
                 }
@@ -1834,8 +1844,15 @@ static bool d_RunGlobalFunc(void* script, const void* objStr, const void* clsStr
                 return false;
             }
             if (std::strcmp(obj, "VRINPUT") == 0) {
-                if (std::strcmp(fn, "NATIVE") == 0 || std::strcmp(fn, "GAMEPAD_AIM") == 0 ||
-                    std::strcmp(fn, "PSICONS") == 0) return false;
+                if (std::strcmp(cls, "MODE") == 0 && fn[0] >= '0' && fn[0] <= '2') {
+                    g_inputMode.store(fn[0] - '0', std::memory_order_release);
+                    return true;
+                }
+                const int im = g_inputMode.load(std::memory_order_acquire);
+                if (std::strcmp(fn, "NATIVE") == 0)      return im != 0;
+                if (std::strcmp(fn, "GAMEPAD_AIM") == 0) return im == 2;
+                if (std::strcmp(fn, "PSICONS") == 0)     return false;
+                if (std::strcmp(fn, "PSREFRESH") == 0)   return true;
                 return g_xrOk && g_xr.Ready();
             }
             if (std::strcmp(obj, "State_Interact_Grab") == 0 && std::strcmp(fn, "SetupGrab") == 0) {
@@ -2201,6 +2218,7 @@ static void d_RenderScene(void* self, float frameTime, void* frustum, void* worl
     // (while scene depth buffer is active, before post-processing runs).
     // Auto-hide VR hands while SOMA's scripted first-person arms are visibly animating.
     const bool scriptedArmsActive =
+        (g_inputMode.load(std::memory_order_acquire) != 0) ||
         g_scriptHideHands.load(std::memory_order_acquire) ||
         (NowSec() - g_scriptedHandsSeenTime.load(std::memory_order_acquire)) < 0.08;
     if (d == 1 && g_inEyePass && frustum && g_xrOk && g_xr.Ready() && g_xrOriginSet && !scriptedArmsActive) {
@@ -2219,6 +2237,7 @@ static void d_RenderScene(void* self, float frameTime, void* frustum, void* worl
             }
             hfi.trigger[0] = in.triggerL; hfi.trigger[1] = in.triggerR;
             hfi.grip[0]    = in.gripL;    hfi.grip[1]    = in.gripR;
+            ApplyGrabSwap(hfi.trigger[0], hfi.grip[0], hfi.trigger[1], hfi.grip[1]);
             for (int h = 0; h < 2; ++h) {
                 if (vrphys::GetHeldFingerCurl(h, hfi.curlOverride[h])) {
                     hfi.curlOverrideValid[h] = true;
@@ -2658,11 +2677,14 @@ static void d_RenderViewport(void* scene, void* viewport, float frameTime, uint3
                     }
                 }
             }
+            float effTrigL = in.triggerL, effGripL = in.gripL;
+            float effTrigR = in.triggerR, effGripR = in.gripR;
+            ApplyGrabSwap(effTrigL, effGripL, effTrigR, effGripR);
             const bool grabHeld[2] = {
-                (in.gripL > 0.45f) || (in.triggerL > 0.45f),
-                (in.triggerR > 0.35f) || (in.gripR > 0.45f)
+                (effGripL > 0.45f) || (effTrigL > 0.45f),
+                (effTrigR > 0.35f) || (effGripR > 0.45f)
             };
-            vrphys::SetEnabled(true);
+            vrphys::SetEnabled(g_inputMode.load(std::memory_order_acquire) == 0);
 
             // Tick physical Omni-Tool / key-item shoulder holsters BEFORE vrphys::Tick so
             // releasing Trigger/Grip inside a shoulder slot sees the held body before vrphys releases it!
@@ -2677,8 +2699,8 @@ static void d_RenderViewport(void* scene, void* viewport, float frameTime, uint3
                     ih[h].localPos[2] = in.handPose[h].position.z;
                     std::memcpy(ih[h].worldPos, gripPos[h], sizeof(ih[h].worldPos));
                     std::memcpy(ih[h].worldRotRM, gripRot[h], sizeof(ih[h].worldRotRM));
-                    ih[h].grip    = (h == 0) ? in.gripL    : in.gripR;
-                    ih[h].trigger = (h == 0) ? in.triggerL : in.triggerR;
+                    ih[h].grip    = (h == 0) ? effGripL : effGripR;
+                    ih[h].trigger = (h == 0) ? effTrigL : effTrigR;
                 }
                 float headLocal[3] = {
                     0.5f * (g_xr.View(0).pose.position.x + g_xr.View(1).pose.position.x),
@@ -3185,8 +3207,12 @@ static void QueueMouseMotion(int x, int y, int xrel, int yrel) {
 static void UpdateControllerInput() {
     if (!g_xrOk || !g_xr.Ready()) return;
     g_xr.SyncInput();
-    const xrs::InputState& in = g_xr.Input();
-    if (!in.active) return;
+    if (g_inputMode.load(std::memory_order_acquire) != 0) return;
+
+    const xrs::InputState& rawIn = g_xr.Input();
+    if (!rawIn.active) return;
+    xrs::InputState in = rawIn;
+    ApplyGrabSwap(in.triggerL, in.gripL, in.triggerR, in.gripR);
 
     static bool loggedFirstCtrl = false;
     if (!loggedFirstCtrl &&
@@ -3213,20 +3239,26 @@ static void UpdateControllerInput() {
         }
     };
 
-    // Live VRBIND button capture listener (used by VR SETTINGS > CONTROLS > BUTTON BINDINGS).
-    if (g_bindListenRole >= 0 && g_bindPropRole < 0) {
-        int pressed = -1;
-        for (int k = 0; k < 14; ++k) {
-            if (in.rawBtn[k]) { pressed = k; break; }
-        }
-        if (g_bindWaitRelease) {
-            if (pressed < 0) g_bindWaitRelease = false;
-        } else if (pressed >= 0) {
-            g_bindPropRole = g_bindListenRole;
-            g_bindPropSrc  = pressed;
-            g_bindListenRole = -1;
-        }
+    // Live VRBIND button capture listener (matching source/s26n.c:4953-4977 s26n_buttons_update):
+    // requires a single button press and suppresses all role/extra actions while listening
+    // or until all 14 buttons are released after applying/cancelling a binding.
+    int pressedCount = 0, pressedIdx = -1;
+    for (int k = 0; k < 14; ++k) {
+        if (in.rawBtn[k]) { ++pressedCount; pressedIdx = k; }
     }
+    if (g_bindListenRole >= 0 && g_bindPropRole < 0) {
+        if (g_bindWaitRelease) {
+            if (pressedCount == 0) g_bindWaitRelease = false;
+        } else if (pressedCount == 1 && pressedIdx >= 0) {
+            g_bindPropRole = g_bindListenRole;
+            g_bindPropSrc  = pressedIdx;
+            g_bindListenRole = -1;
+            g_bindSuppress = true;
+        }
+    } else if (g_bindSuppress && pressedCount == 0) {
+        g_bindSuppress = false;
+    }
+    const bool bindBlocked = (g_bindListenRole >= 0) || g_bindSuppress;
 
     // On Steam Frame controllers, default Role 6 (Recall Omni-Tool) to D-Pad Down (src 8)
     // unless the user explicitly changed or cleared Role 6 in VR Settings -> Controls.
@@ -3241,12 +3273,12 @@ static void UpdateControllerInput() {
     }
 
     auto roleDown = [&](int role) -> bool {
-        if (role < 0 || role >= 7) return false;
+        if (bindBlocked || role < 0 || role >= 7) return false;
         int src = g_bindMap[role];
         return (src >= 0 && src < 14) ? in.rawBtn[src] : false;
     };
     auto extraUnmapped = [&](int src) -> bool {
-        if (src < 6 || src >= 14 || !in.rawBtn[src]) return false;
+        if (bindBlocked || src < 6 || src >= 14 || !in.rawBtn[src]) return false;
         for (int r = 0; r < 7; ++r) if (g_bindMap[r] == src) return false;
         return true;
     };
@@ -3393,7 +3425,7 @@ static void UpdateControllerInput() {
         // Right trigger or Role 0 (Right A) clicks; Role 1 (Right B), Role 2 (Pause), or Menu presses Escape.
         syncBtn(g_ctrlPrev.lmb, (in.triggerR > 0.55f) || roleDown(0), SDL_BUTTON_LEFT);
         syncBtn(g_ctrlPrev.rmb, (in.triggerL > 0.55f), SDL_BUTTON_RIGHT);
-        syncKey(g_ctrlPrev.esc, in.menu || roleDown(1) || roleDown(2) || extraUnmapped(13), SDL_SCANCODE_ESCAPE, SDLK_ESCAPE);
+        syncKey(g_ctrlPrev.esc, (!bindBlocked && in.menu) || roleDown(1) || roleDown(2) || extraUnmapped(13), SDL_SCANCODE_ESCAPE, SDLK_ESCAPE);
     } else {
         const int pState = g_playerState.load(std::memory_order_relaxed);
         const bool inTerminal = (pState == 8 || pState == 9);
@@ -3776,7 +3808,7 @@ static void UpdateControllerInput() {
         const bool modalBack = inTerminal || inRead || inZoom;
         const bool jumpBtn   = roleDown(0);
         const bool runBack   = roleDown(1);
-        const bool pauseBtn  = in.menu || roleDown(2) || extraUnmapped(13);
+        const bool pauseBtn  = (!bindBlocked && in.menu) || roleDown(2) || extraUnmapped(13);
         const bool crouchBtn = roleDown(4);
         const bool flashBtn  = headFlashKey || extraUnmapped(10) || extraUnmapped(6);
         const bool invBtn    = shoulderTabKey || extraUnmapped(11) || extraUnmapped(12);
@@ -3800,7 +3832,22 @@ static void UpdateControllerInput() {
             rightHandInShoulder = vrcomfort::InShoulderSlot(0, hp, ty, rh, g_worldScale, dep) ||
                                   vrcomfort::InShoulderSlot(1, hp, ty, rh, g_worldScale, dep);
         }
-        const bool gripInteract = !inTerminal && !rightHandInShoulder && (in.gripR > 0.55f);
+        // Right Grip outside shoulder slots & terminals also drives eAction_Interact so both
+        // Trigger and Grip grab props, doors, levers, and tools naturally.
+        // Require a fresh Grip press outside shoulder slots while not already carrying a
+        // force-latched item (so drawing the Omni-Tool over your right shoulder never fires LMB
+        // when your hand moves forward out of the shoulder zone).
+        static bool s_prevGripR = false;
+        static bool s_gripInteractLatched = false;
+        const bool gripRDown = (in.gripR > 0.55f);
+        const bool gripRHeld = (in.gripR > 0.45f);
+        if (!gripRHeld || inTerminal) {
+            s_gripInteractLatched = false;
+        } else if (gripRDown && !s_prevGripR && !rightHandInShoulder && !vrphys::GetHeldBody(1)) {
+            s_gripInteractLatched = true;
+        }
+        s_prevGripR = gripRDown;
+        const bool gripInteract = s_gripInteractLatched;
         syncBtn(g_ctrlPrev.lmb,   (in.triggerR > 0.50f) || gripInteract || (inTerminal && (jumpBtn || termTouchDown)), SDL_BUTTON_LEFT);
         syncBtn(g_ctrlPrev.rmb,   (in.triggerL > 0.50f) || (modalBack && runBack), SDL_BUTTON_RIGHT);
         syncKey(g_ctrlPrev.shift, (in.gripL > 0.50f) || s_dtRun || (!modalBack && runBack), SDL_SCANCODE_LSHIFT, SDLK_LSHIFT);
