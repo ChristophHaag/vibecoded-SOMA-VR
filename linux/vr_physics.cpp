@@ -71,6 +71,9 @@ using PFN_NewtonBodyGetAABB       = void (*)(const void* body, float* p0, float*
 using PFN_NewtonBodyGetFirstJoint = void* (*)(const void* body);
 using PFN_NewtonBodyGetNextJoint  = void* (*)(const void* body, const void* joint);
 using PFN_NewtonJointGetBody      = const void* (*)(const void* joint);
+using PFN_NewtonBodySetMatrix     = void (*)(const void* body, const float* mtx);
+using PFN_NewtonTransformCb       = void (*)(const void* body, const float* mtx, int threadIdx);
+using PFN_NewtonGetTransformCb    = PFN_NewtonTransformCb (*)(const void* body);
 
 static PFN_NewtonBodyAddForce      o_AddForce      = nullptr;
 static PFN_NewtonBodyAddTorque     o_AddTorque     = nullptr;
@@ -83,6 +86,8 @@ static PFN_NewtonBodyGetFirstJoint p_GetFirstJoint = nullptr;
 static PFN_NewtonBodyGetNextJoint  p_GetNextJoint  = nullptr;
 static PFN_NewtonJointGetBody      p_JointGetBody0 = nullptr;
 static PFN_NewtonJointGetBody      p_JointGetBody1 = nullptr;
+static PFN_NewtonBodySetMatrix     p_SetMatrix     = nullptr;
+static PFN_NewtonGetTransformCb    p_GetXformCb    = nullptr;
 
 static LogFn g_log = nullptr;
 static std::atomic<bool> g_enabled{false};
@@ -295,6 +300,8 @@ bool InstallHooks(LogFn logFn) {
     p_GetNextJoint  = (PFN_NewtonBodyGetNextJoint)resolve("NewtonBodyGetNextJoint");
     p_JointGetBody0 = (PFN_NewtonJointGetBody)resolve("NewtonJointGetBody0");
     p_JointGetBody1 = (PFN_NewtonJointGetBody)resolve("NewtonJointGetBody1");
+    p_SetMatrix     = (PFN_NewtonBodySetMatrix)resolve("NewtonBodySetMatrix");
+    p_GetXformCb    = (PFN_NewtonGetTransformCb)resolve("NewtonBodyGetTransformCallback");
 
     void* addF = resolve("NewtonBodyAddForce");
     void* addT = resolve("NewtonBodyAddTorque");
@@ -612,6 +619,82 @@ int Tick(const bool handValid[2],
 
 bool IsHolding() {
     return g_heldBody.load(std::memory_order_acquire) != nullptr;
+}
+
+const void* GetHeldBody(int hand) {
+    const void* b = g_heldBody.load(std::memory_order_acquire);
+    if (!b) return nullptr;
+    if (hand < 0 || hand == g_primaryHand || g_twoHandActive) return b;
+    return nullptr;
+}
+
+bool IsBodyHeld(const void* rawNewton) {
+    return rawNewton && g_heldBody.load(std::memory_order_acquire) == rawNewton;
+}
+
+bool ForceLatchBody(int hand, const void* rawNewton, const float handPos[3],
+                    const float handRotRM[9], const char* itemName) {
+    if (!rawNewton || hand < 0 || hand > 1 || !handPos || !handRotRM || !p_SetMatrix) return false;
+    const authored_grips::S26EJGrip* grip = authored_grips::FindAnyKind(hand, itemName);
+    float desiredRot[9];
+    if (grip) {
+        Mul3x3(handRotRM, grip->rotation, desiredRot);
+    } else {
+        std::memcpy(desiredRot, handRotRM, sizeof(desiredRot));
+    }
+    // Newton 4x4 column-major matrix from row-major desiredRot + handPos
+    float bm[16] = {
+        desiredRot[0], desiredRot[3], desiredRot[6], 0.0f,
+        desiredRot[1], desiredRot[4], desiredRot[7], 0.0f,
+        desiredRot[2], desiredRot[5], desiredRot[8], 0.0f,
+        handPos[0],    handPos[1],    handPos[2],    1.0f
+    };
+    p_SetMatrix(rawNewton, bm);
+    if (p_GetXformCb) {
+        if (auto cb = p_GetXformCb(rawNewton)) cb(rawNewton, bm, 0);
+    }
+    alignas(16) float zero[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+    if (o_SetVelocity) o_SetVelocity(rawNewton, zero);
+    if (p_SetOmega)    p_SetOmega(rawNewton, zero);
+
+    g_primaryHand = hand;
+    g_twoHandActive = false;
+    g_activeAuthoredGrip = grip;
+    if (grip) {
+        std::memcpy(g_relRot, grip->rotation, sizeof(g_relRot));
+    } else {
+        float I[9] = {1,0,0, 0,1,0, 0,0,1};
+        std::memcpy(g_relRot, I, sizeof(g_relRot));
+    }
+    g_relRotValid = true;
+    g_prevHandPos[0] = handPos[0]; g_prevHandPos[1] = handPos[1]; g_prevHandPos[2] = handPos[2];
+    g_prevHandValid = true;
+    g_latchTime = NowSec();
+    g_heldQuietSince = g_latchTime;
+    g_heldSawForce.store(1, std::memory_order_release);
+    g_heldBody.store(rawNewton, std::memory_order_release);
+    g_grabStateActive.store(true, std::memory_order_release);
+    g_grabHeld.store(true, std::memory_order_release);
+    {
+        std::lock_guard<std::mutex> lk(g_assemblyMutex);
+        if (!CollectLooseAssembly(rawNewton, g_assemblyBodies, &g_assemblyCount)) g_assemblyCount = 0;
+    }
+    if (g_log) g_log("VR physics: force-latched '%s' (%p) into hand %d", itemName ? itemName : "?", rawNewton, hand);
+    return true;
+}
+
+void ReleaseBody(const void* rawNewton) {
+    if (!rawNewton) return;
+    const void* expected = rawNewton;
+    if (g_heldBody.compare_exchange_strong(expected, nullptr, std::memory_order_acq_rel)) {
+        g_wantVelValid.store(false, std::memory_order_release);
+        g_relRotValid = false;
+        g_prevHandValid = false;
+        g_twoHandActive = false;
+        g_activeAuthoredGrip = nullptr;
+        std::lock_guard<std::mutex> lk(g_assemblyMutex);
+        g_assemblyCount = 0;
+    }
 }
 
 bool GetHeldFingerCurl(int hand, float outCurl[5]) {

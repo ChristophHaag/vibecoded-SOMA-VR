@@ -29,6 +29,13 @@ void NoteFocusedEntityName(const char* name);
 
 // Returns true if a physics body is currently latched and carried by the VR hand(s).
 bool IsHolding();
+const void* GetHeldBody(int hand = -1);
+bool IsBodyHeld(const void* rawNewton);
+
+// Force-latch a specific loose Newton body into `hand` (0=L, 1=R) for phone/holster retrieval.
+bool ForceLatchBody(int hand, const void* rawNewton, const float handPos[3],
+                    const float handRotRM[9], const char* itemName);
+void ReleaseBody(const void* rawNewton);
 
 // If hand (0=left, 1=right) is holding the body, writes finger curl (0..1) around it
 // (using authored grip curls from source/authored_grips_el.inc when available).

@@ -13,6 +13,12 @@ struct HostCallbacks {
     void (*releasePhysicsHold)() = nullptr;
     void (*setScriptReturnVec3)(void* script, const float v[3]) = nullptr;
     void (*onMapTransition)(bool entering) = nullptr;
+    bool (*runGlobalFunc)(const char* obj, const char* cls, const char* fn) = nullptr;
+    void (*markHintNear)(int hintId) = nullptr;
+    bool (*forceLatchBody)(int hand, const void* rawNewton, const float handPos[3],
+                           const float handRotRM[9], const char* itemName) = nullptr;
+    void (*releaseBody)(const void* rawNewton) = nullptr;
+    const void* (*getHeldBody)(int hand) = nullptr;
     bool (*isGameplayVR)() = nullptr;
     bool (*isPaused)() = nullptr;
     bool (*isCutsceneHidden)() = nullptr;
@@ -28,11 +34,13 @@ struct HandSample {
     bool  valid = false;
     float palmPos[3] = {};
     float palmFwd[3] = {};
+    float palmRotRM[9] = {1,0,0, 0,1,0, 0,0,1};
     float tipPos[3]  = {}; // index fingertip estimate in world coords
     float tipDir[3]  = {};
     float trigger    = 0.0f;
     float grip       = 0.0f;
     float indexCurl  = 0.0f;
+    float fistSum    = 0.0f; // sum of 4 non-thumb curls (0..4)
     bool  holding    = false;
 };
 
@@ -65,5 +73,8 @@ void OnImGuiSendVirtPos(void* imgui);
 bool GetTerminalTouchState(float outVirtPos[2], bool* outClickDown);
 bool IsTerminalSurfaceActive();
 bool IsWorldControlsAllowedInTerminal();
+
+// Phone guide frame helper (VRGUIDE/PHONE) for helper_vr_phone_q.hps
+bool HandleGuidePhoneToken(void* script, const char* fn);
 
 } // namespace vrinteract

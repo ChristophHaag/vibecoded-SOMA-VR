@@ -894,6 +894,7 @@ static void d_LoadResDirs(void* resources, const void* fileStr, bool addMain, bo
         "script/helpers/helper_player.hps",
         "script/helpers/helper_vr_escape_hw.hps",
         "script/helpers/helper_vr_guidance_hr.hps",
+        "script/helpers/helper_vr_phone_q.hps",
         "script/helpers/helper_vr_roomscale_hr.hps",
         "script/helpers/helper_vr_seat_hu.hps",
         "script/helpers/helper_vr_traversal_hy.hps",
@@ -903,6 +904,7 @@ static void d_LoadResDirs(void* resources, const void* fileStr, bool addMain, bo
         "script/modules/HighlightEffectHandler.hps",
         "script/modules/HintHandler.hps",
         "script/modules/MenuHandler.hps",
+        "script/modules/PlayerEnergyHandler.hps",
         "script/modules/PlayerHandsHandler.hps",
         "script/player/MoveState_Normal.hps",
         "script/player/Player.hps",
@@ -915,6 +917,7 @@ static void d_LoadResDirs(void* resources, const void* fileStr, bool addMain, bo
         "script/player/PlayerState_Interact_Terminal.hps",
         "script/player/PlayerState_InteractiveCameraAnimation.hps",
         "script/props/Prop_Button.hps",
+        "script/props/Prop_EnergySource.hps",
         "script/props/Prop_HandheldTerminal.hps",
         "script/props/Prop_LevelDoor.hps",
         "script/props/Prop_Lever.hps",
@@ -961,6 +964,7 @@ static void d_LoadResDirs(void* resources, const void* fileStr, bool addMain, bo
         "entities/station/terminals/theta_panel_terminal/theta_panel_nobase_terminaln.ent",
         "entities/station/terminals/theta_panel_terminal/theta_panel_nobase_terminaln_elevator.ent",
         "entities/urban/tech/computer_laptop/computer_laptop.ent",
+        "entities/vr/phone_q.ent",
         "entities/vr/s26az/02_03_delta_02_04_computer_relaystation_broken.ent",
         "entities/vr/s26az/03_01_omicron_outside_computer_table_small.ent",
         "entities/vr/s26az/03_02_omicron_inside_computer_dive_preparation_screen.ent",
@@ -1543,6 +1547,9 @@ static bool d_RunGlobalFunc(void* script, const void* objStr, const void* clsStr
                     CowStringBuf<char, 64> retStr(vbuf);
                     p_ScriptSetGlobalRet(script, retStr.stdStrPtr());
                     return true;
+                }
+                if (std::strncmp(fn, "PHONE", 5) == 0) {
+                    return vrinteract::HandleGuidePhoneToken(script, fn);
                 }
                 return false;
             }
@@ -2372,6 +2379,7 @@ static void d_RenderViewport(void* scene, void* viewport, float frameTime, uint3
                     if (!gripValid[h]) continue;
                     hs[h].valid = true;
                     std::memcpy(hs[h].palmPos, gripPos[h], sizeof(hs[h].palmPos));
+                    std::memcpy(hs[h].palmRotRM, gripRot[h], sizeof(hs[h].palmRotRM));
                     // Forward vector = -Z column of row-major gripRot
                     hs[h].palmFwd[0] = -gripRot[h][2];
                     hs[h].palmFwd[1] = -gripRot[h][5];
@@ -2384,7 +2392,10 @@ static void d_RenderViewport(void* scene, void* viewport, float frameTime, uint3
                     hs[h].trigger   = (h == 0) ? in.triggerL : in.triggerR;
                     hs[h].grip      = (h == 0) ? in.gripL    : in.gripR;
                     hs[h].indexCurl = in.fingerValid[h] ? in.fingerCurl[h][1] : hs[h].trigger;
-                    hs[h].holding   = vrphys::IsHolding();
+                    hs[h].fistSum   = in.fingerValid[h]
+                                          ? (in.fingerCurl[h][1] + in.fingerCurl[h][2] + in.fingerCurl[h][3] + in.fingerCurl[h][4])
+                                          : (hs[h].grip * 4.0f);
+                    hs[h].holding   = (vrphys::GetHeldBody(h) != nullptr);
                 }
                 const float headW[3] = { g_hmdCamMatrix[3], g_hmdCamMatrix[7], g_hmdCamMatrix[11] };
                 vrinteract::Tick(hs, headW, pullDt);
@@ -2720,6 +2731,22 @@ static void InstallEngineHooks() {
                 g_handFamilyRefreshPending = true;
             }
         };
+        cb.runGlobalFunc = [](const char* obj, const char* cls, const char* fn) -> bool {
+            if (!p_StaticRunGlobal || !obj || !fn) return false;
+            CowStringBuf<char, 96> sObj(obj);
+            CowStringBuf<char, 96> sCls(cls ? cls : "");
+            CowStringBuf<char, 96> sFn(fn);
+            return p_StaticRunGlobal(sObj.stdStrPtr(), sCls.stdStrPtr(), sFn.stdStrPtr());
+        };
+        cb.markHintNear = [](int hintId) {
+            vrhud::MarkHintNear(hintId, (uint32_t)g_stereoFrames.load(std::memory_order_relaxed));
+        };
+        cb.forceLatchBody = [](int hand, const void* rawNewton, const float handPos[3],
+                               const float handRotRM[9], const char* itemName) -> bool {
+            return vrphys::ForceLatchBody(hand, rawNewton, handPos, handRotRM, itemName);
+        };
+        cb.releaseBody = [](const void* rawNewton) { vrphys::ReleaseBody(rawNewton); };
+        cb.getHeldBody = [](int hand) -> const void* { return vrphys::GetHeldBody(hand); };
         cb.isGameplayVR     = []() -> bool { return g_xrOk && g_xr.Ready() && g_gameplayMode.load(); };
         cb.isPaused         = []() -> bool { return g_pausedInGame; };
         cb.isCutsceneHidden = []() -> bool { return g_scriptHideHands.load(std::memory_order_acquire); };

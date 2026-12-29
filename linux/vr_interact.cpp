@@ -82,18 +82,20 @@ using PFN_MapDestroy      = void (*)(void* mapHandler, void* map, bool a, bool b
 using PFN_EntOnInteract   = bool (*)(void* ent, int type, void* body, const float* focusPos, const void* dataStr);
 using PFN_EntCanInteract  = bool (*)(void* ent, int type, void* body);
 using PFN_EntInteractDis  = bool (*)(void* ent);
-using PFN_NewtonGetMatrix = void (*)(const void* body, float* mtx);
-using PFN_NewtonGetAABB   = void (*)(const void* body, float* p0, float* p1);
+using PFN_NewtonGetMatrix  = void (*)(const void* body, float* mtx);
+using PFN_NewtonGetAABB    = void (*)(const void* body, float* p0, float* p1);
+using PFN_NewtonGetUserData = void* (*)(const void* body);
 
-static PFN_GetMainBody     o_PropGetMainBody  = nullptr;
-static PFN_GetMainBody     o_AreaGetMainBody  = nullptr;
-static PFN_MapOnEnter      o_MapOnEnter       = nullptr;
-static PFN_MapDestroy      o_MapDestroy       = nullptr;
-static PFN_EntOnInteract   p_EntOnInteract    = nullptr;
-static PFN_EntCanInteract  p_EntCanInteract   = nullptr;
-static PFN_EntInteractDis  p_EntInteractDis   = nullptr;
-static PFN_NewtonGetMatrix p_NewtonGetMatrix  = nullptr;
-static PFN_NewtonGetAABB   p_NewtonGetAABB    = nullptr;
+static PFN_GetMainBody      o_PropGetMainBody   = nullptr;
+static PFN_GetMainBody      o_AreaGetMainBody   = nullptr;
+static PFN_MapOnEnter       o_MapOnEnter        = nullptr;
+static PFN_MapDestroy       o_MapDestroy        = nullptr;
+static PFN_EntOnInteract    p_EntOnInteract     = nullptr;
+static PFN_EntCanInteract   p_EntCanInteract    = nullptr;
+static PFN_EntInteractDis   p_EntInteractDis    = nullptr;
+static PFN_NewtonGetMatrix  p_NewtonGetMatrix   = nullptr;
+static PFN_NewtonGetAABB    p_NewtonGetAABB     = nullptr;
+static PFN_NewtonGetUserData p_NewtonGetUserData = nullptr;
 
 static HostCallbacks g_cb{};
 static LogFn         g_log = nullptr;
@@ -166,6 +168,29 @@ static char     g_padName[128] = {};
 static bool     g_padActive = false;
 static bool     g_readCapture = false;
 
+// Milestone 9: WAU Healing (VRHEAL) + Physical Story Phone (VRPHONEX / VRPHONEQ)
+static HandSample g_lastHands[2]{};
+static float      g_lastHeadW[3] = {};
+static bool       g_manualHeal = false;
+static bool       g_healCaptureScope = false;
+static char       g_healCaptureName[128] = {};
+static const void* g_healCapturedBody = nullptr;
+
+static bool        g_phoneActive = false;
+static bool        g_phonePending = false;
+static bool        g_phoneRequest = false;
+static bool        g_phoneCapture = false;
+static bool        g_phoneAnswered = false;
+static bool        g_phoneGripArmed = false;
+static int         g_phoneTap = 0; // 0=none, 1=Accept, 2=Reject
+static bool        g_phoneTapArmed[2] = { false, false };
+static float       g_phonePulseTimer = 0.0f;
+static uint32_t    g_phoneLeaseFrames = 0;
+static const void* g_phoneRaw = nullptr;
+static void*       g_phoneWrapper = nullptr;
+static float       g_phoneGuideRows[3][3] = {};
+static uint32_t    g_phoneGuideMask = 0;
+
 static std::mutex g_stateMutex;
 
 static const void* RawFromWrapper(void* wrapper) {
@@ -194,6 +219,13 @@ static void RecordMainBodyCapture(void* entity, void* bodyWrapper) {
     if (g_rockerCapture) {
         g_rockerMain = { entity, bodyWrapper, raw };
         g_rockerMainValid = (raw != nullptr);
+    }
+    if (g_healCaptureScope && raw) {
+        g_healCapturedBody = raw;
+    }
+    if (g_phoneCapture && raw) {
+        g_phoneRaw = raw;
+        g_phoneWrapper = bodyWrapper;
     }
     if (g_captureArmed.load(std::memory_order_acquire)) {
         g_captured = { entity, bodyWrapper, raw };
@@ -278,6 +310,14 @@ void ResetMapState(const char* reason) {
     g_padName[0] = '\0';
     g_padActive = false;
     g_readCapture = false;
+    g_manualHeal = false;
+    g_healCaptureScope = false;
+    g_healCaptureName[0] = '\0';
+    g_healCapturedBody = nullptr;
+    g_phoneActive = g_phonePending = g_phoneRequest = g_phoneCapture = false;
+    g_phoneAnswered = g_phoneGripArmed = false;
+    g_phoneTap = 0; g_phoneTapArmed[0] = g_phoneTapArmed[1] = false;
+    g_phoneRaw = nullptr; g_phoneWrapper = nullptr; g_phoneGuideMask = 0;
     if (g_log && reason) g_log("VR interact: map state reset (%s)", reason);
 }
 
@@ -413,14 +453,80 @@ static float DistPointToBodyAABB(const void* rawNewton, const float p[3], float 
 }
 
 void Tick(const HandSample hands[2], const float headWorldPos[3], float dt) {
-    (void)headWorldPos;
-    (void)dt;
+    {
+        std::lock_guard<std::mutex> lk(g_stateMutex);
+        g_lastHands[0] = hands[0];
+        g_lastHands[1] = hands[1];
+        if (headWorldPos) {
+            g_lastHeadW[0] = headWorldPos[0];
+            g_lastHeadW[1] = headWorldPos[1];
+            g_lastHeadW[2] = headWorldPos[2];
+        }
+    }
     if (g_mapTransitioning.load(std::memory_order_acquire)) return;
     if (!g_cb.isGameplayVR || !g_cb.isGameplayVR()) return;
     if (g_cb.isPaused && g_cb.isPaused()) return;
     if (g_cb.isCutsceneHidden && g_cb.isCutsceneHidden()) return;
     const int pState = g_cb.getPlayerState ? g_cb.getPlayerState() : 0;
     const float scale = g_cb.getWorldScale ? g_cb.getWorldScale() : 1.0f;
+
+    // -1) Story phone ringing / retrieval / Accept-Reject fingertip tap (exact UV math from source/phone_x.inc)
+    if (g_phoneActive) {
+        std::lock_guard<std::mutex> lk(g_stateMutex);
+        if (++g_phoneLeaseFrames > 180) {
+            g_phoneActive = g_phonePending = g_phoneRequest = false;
+        } else if (g_phonePending) {
+            const bool rValid = hands[1].valid;
+            const bool rOcc   = g_cb.getHeldBody && (g_cb.getHeldBody(1) != nullptr);
+            if (!rValid || rOcc) {
+                g_phoneGripArmed = false;
+                g_phoneRequest   = false;
+            } else {
+                const float sq = std::max(hands[1].grip, hands[1].trigger);
+                if (sq < 0.28f) { g_phoneGripArmed = true; g_phoneRequest = false; }
+                if (sq > 0.55f && g_phoneGripArmed) { g_phoneGripArmed = false; g_phoneRequest = true; }
+                if (dt > 0.0f && dt < 0.1f) g_phonePulseTimer -= dt;
+                if (g_phonePulseTimer <= 0.0f && !g_phoneRequest) {
+                    if (g_cb.pulseHaptic) g_cb.pulseHaptic(1, 0.16f, 0.035f);
+                    g_phonePulseTimer = 0.85f;
+                }
+            }
+        } else if (!g_phoneAnswered && g_phoneTap == 0 && g_phoneRaw && p_NewtonGetMatrix) {
+            float bm[16];
+            p_NewtonGetMatrix(g_phoneRaw, bm);
+            const float tipR = 0.012f * scale;
+            for (int h = 0; h < 2; ++h) {
+                if (!hands[h].valid || (g_cb.getHeldBody && g_cb.getHeldBody(h) == g_phoneRaw)) {
+                    g_phoneTapArmed[h] = false;
+                    continue;
+                }
+                float d[3] = {
+                    hands[h].tipPos[0] - bm[12],
+                    hands[h].tipPos[1] - bm[13],
+                    hands[h].tipPos[2] - bm[14]
+                };
+                float lx = d[0]*bm[0] + d[1]*bm[1] + d[2]*bm[2];
+                float ly = d[0]*bm[4] + d[1]*bm[5] + d[2]*bm[6];
+                float lz = d[0]*bm[8] + d[1]*bm[9] + d[2]*bm[10];
+                // Exact UV mapping from source/phone_x.inc s26x_phone_hit
+                float u = (0.04055895f - lz) / 0.08111791f;
+                float v = (lx + 0.07223097f) / 0.1433988f;
+                float dist = ly - 0.00689458f;
+                if (dist > tipR + 0.025f) { g_phoneTapArmed[h] = true; continue; }
+                if (dist < -0.004f)       { g_phoneTapArmed[h] = false; continue; }
+                if (dist > tipR + 0.012f) continue;
+                int hit = (v >= 0.60f && v <= 0.775f)
+                              ? ((u >= 0.05f && u <= 0.50f) ? 1 : ((u >= 0.525f && u <= 0.975f) ? 2 : 0))
+                              : 0;
+                if (hit != 0 && g_phoneTapArmed[h]) {
+                    g_phoneTapArmed[h] = false;
+                    g_phoneTap = hit;
+                    if (g_cb.pulseHaptic) g_cb.pulseHaptic(h, 0.35f, 0.030f);
+                    break;
+                }
+            }
+        }
+    }
 
     // 0) Direct fingertip touch on 3D terminal / handheld tablet screens (sharing terminal_sweep_hr & terminal_touch_hs)
     if (g_termSurfaceValid.load(std::memory_order_acquire) && (pState == 8 || pState == 9)) {
@@ -802,10 +908,207 @@ bool HandleToken(void* script, const char* obj, const char* cls, const char* fn,
     }
 
     if (std::strcmp(obj, "VRSOCKETHELD") == 0) {
+        uint32_t id = 0;
+        if (!ParseU32(cls, &id) || !g_cb.getHeldBody || !p_NewtonGetUserData) {
+            *outResult = false;
+            return true;
+        }
+        const bool isRel = (fn && fn[0] == 'R');
+        for (int h = 0; h < 2; ++h) {
+            const void* raw = g_cb.getHeldBody(h);
+            if (!raw) continue;
+            void* w = p_NewtonGetUserData(raw);
+            if (!w) continue;
+            if (*(const uint32_t*)((const uint8_t*)w + boff::kUniqueID) != id) continue;
+            if (isRel) {
+                if (g_cb.releaseBody) g_cb.releaseBody(raw);
+                *outResult = true;
+                return true;
+            }
+            *outResult = true;
+            return true;
+        }
         *outResult = false;
         return true;
     }
 
+    if (std::strcmp(obj, "VRHEAL") == 0) {
+        if (!fn || !fn[0]) { *outResult = false; return true; }
+        if (fn[0] == 'E') { g_manualHeal = false; g_healCaptureScope = false; *outResult = true; return true; }
+        if (fn[0] == 'D') { g_healCaptureScope = false; *outResult = true; return true; }
+        if (fn[0] == 'C') {
+            g_healCapturedBody = nullptr;
+            g_healCaptureName[0] = '\0';
+            if (!g_manualHeal && cls && cls[0]) {
+                std::strncpy(g_healCaptureName, cls, sizeof(g_healCaptureName) - 1);
+                g_healCaptureName[sizeof(g_healCaptureName) - 1] = '\0';
+                g_healCaptureScope = true;
+            }
+            *outResult = true;
+            return true;
+        }
+        if (fn[0] == 'B') { g_manualHeal = true; *outResult = true; return true; }
+        if (g_manualHeal || g_mapTransitioning.load(std::memory_order_acquire) ||
+            (g_cb.getPlayerState && g_cb.getPlayerState() != 0)) {
+            *outResult = true;
+            return true;
+        }
+        // Parse "x,y,z,stage[,ax,ay,az]" (matching source/s26n.c s26_heal_token)
+        float v[7] = {};
+        int n = 0;
+        const char* p = fn;
+        while (*p && n < 7) {
+            char* end = nullptr;
+            v[n] = std::strtof(p, &end);
+            if (end == p || !std::isfinite(v[n])) break;
+            ++n;
+            p = end;
+            if (*p == ',') ++p;
+        }
+        if (n != 4 && n != 7) { *outResult = true; return true; }
+        const int stage = (int)v[3];
+        if (stage < 0 || stage > 4) { *outResult = true; return true; }
+        if (stage == 4 && (!cls || std::strcmp(cls, "Alpha") != 0)) { *outResult = true; return true; }
+        const float scale = g_cb.getWorldScale ? g_cb.getWorldScale() : 1.0f;
+
+        HandSample hs[2];
+        { std::lock_guard<std::mutex> lk(g_stateMutex); hs[0] = g_lastHands[0]; hs[1] = g_lastHands[1]; }
+        for (int h = 0; h < 2; ++h) {
+            if (!hs[h].valid || hs[h].holding) continue;
+            float hx = hs[h].palmPos[0] - v[0], hy = hs[h].palmPos[1] - v[1], hz = hs[h].palmPos[2] - v[2];
+            if (hx*hx + hy*hy + hz*hz < (0.65f * scale) * (0.65f * scale) && g_cb.markHintNear) {
+                const int hintId = (stage == 4) ? 11 : ((stage >= 2) ? 10 : 9);
+                g_cb.markHintNear(hintId);
+            }
+            if (stage == 4 && h != 0) continue; // Site Alpha requires left hand
+            const bool isFist = (hs[h].fistSum >= 2.6f) || (hs[h].grip > 0.55f);
+            if (stage >= 2 && !isFist) continue;
+            const float* contact = (stage >= 2 || hs[h].indexCurl > 0.45f) ? hs[h].palmPos : hs[h].tipPos;
+            float dx = contact[0] - v[0], dy = contact[1] - v[1], dz = contact[2] - v[2];
+            float d2 = dx*dx + dy*dy + dz*dz;
+            bool reached = false;
+            if (n == 7 && stage >= 2) {
+                float axial = dx*v[4] + dy*v[5] + dz*v[6];
+                float radial2 = std::max(0.0f, d2 - axial*axial);
+                float width = (stage == 4 ? 0.12f : 0.065f) * scale;
+                reached = (axial >= -0.14f * scale && axial <= 0.045f * scale && radial2 <= width*width);
+            } else {
+                float rad = (stage == 4 ? 0.085f : 0.075f) * scale;
+                reached = (d2 <= rad * rad);
+            }
+            if (!reached) continue;
+            if (g_cb.pulseHaptic) g_cb.pulseHaptic(h, 0.55f, 0.06f);
+            if (stage == 4) {
+                if (g_cb.runGlobalFunc) g_cb.runGlobalFunc("PlayerHandsHandler", "cScrPlayerHandsHandler", "HPL3VR_AlphaTouch");
+            } else if (cls && cls[0] && g_cb.runGlobalFunc) {
+                g_cb.runGlobalFunc(cls, "cScrPropEnergySource", "_Global_VRBeginHeal");
+            }
+            break;
+        }
+        *outResult = true;
+        return true;
+    }
+
+    if (std::strcmp(obj, "VRPHONEX") == 0) {
+        std::lock_guard<std::mutex> lk(g_stateMutex);
+        if (!fn || !fn[0]) { *outResult = false; return true; }
+        if (fn[0] == 'E') {
+            g_phoneActive = g_phonePending = g_phoneRequest = g_phoneCapture = false;
+            g_phoneAnswered = g_phoneGripArmed = false;
+            g_phoneTap = 0; g_phoneRaw = nullptr; g_phoneWrapper = nullptr;
+            *outResult = true; return true;
+        }
+        if (fn[0] == 'B') {
+            g_phoneActive = true; g_phonePending = g_phoneRequest = g_phoneCapture = false;
+            g_phoneAnswered = false; g_phoneTap = 0; g_phoneLeaseFrames = 0;
+            *outResult = true; return true;
+        }
+        if (fn[0] == 'F') { g_phoneActive = true; g_phoneLeaseFrames = 0; *outResult = true; return true; }
+        if (!g_phoneActive) { *outResult = false; return true; }
+        g_phoneLeaseFrames = 0;
+        if (fn[0] == 'P') {
+            if (!g_phonePending) { g_phoneGripArmed = false; g_phonePulseTimer = 0.0f; }
+            g_phonePending = true; g_phoneRaw = nullptr; g_phoneWrapper = nullptr;
+            *outResult = true; return true;
+        }
+        if (fn[0] == 'V') { g_phonePending = false; g_phoneRequest = false; *outResult = true; return true; }
+        if (fn[0] == 'C') { g_phoneCapture = true; g_phoneRaw = nullptr; g_phoneWrapper = nullptr; *outResult = true; return true; }
+        if (fn[0] == 'D') { g_phoneCapture = false; *outResult = (g_phoneRaw != nullptr); return true; }
+        if (fn[0] == 'G') { *outResult = g_phoneRequest; return true; }
+        if (fn[0] == 'K') { g_phoneRequest = false; g_phoneGripArmed = false; *outResult = true; return true; }
+        if (fn[0] == 'S') { g_phoneAnswered = true; g_phoneTap = 0; *outResult = true; return true; }
+        if (fn[0] == 'A' || fn[0] == 'J') {
+            int want = (fn[0] == 'A') ? 1 : 2;
+            if (g_phoneTap == want) { g_phoneTap = 0; *outResult = true; }
+            else *outResult = false;
+            return true;
+        }
+        if (fn[0] == 'R') {
+            if (!g_phoneRaw || !g_lastHands[1].valid || !g_cb.forceLatchBody) { *outResult = false; return true; }
+            bool ok = g_cb.forceLatchBody(1, g_phoneRaw, g_lastHands[1].palmPos, g_lastHands[1].palmRotRM, "Phone");
+            if (ok) {
+                g_phoneRequest = false; g_phonePending = false;
+                g_phoneTapArmed[0] = g_phoneTapArmed[1] = false;
+                if (g_cb.pulseHaptic) g_cb.pulseHaptic(1, 0.45f, 0.04f);
+            }
+            *outResult = ok; return true;
+        }
+        *outResult = true;
+        return true;
+    }
+
+    if (std::strcmp(obj, "VRPHONEQ") == 0) {
+        uint32_t id = 0;
+        if (!ParseU32(cls, &id) || !g_cb.getHeldBody || !p_NewtonGetUserData) {
+            *outResult = false; return true;
+        }
+        const bool checkNear = (fn && fn[0] == 'N');
+        const float scale = g_cb.getWorldScale ? g_cb.getWorldScale() : 1.0f;
+        for (int h = 0; h < 2; ++h) {
+            const void* raw = g_cb.getHeldBody(h);
+            if (!raw) continue;
+            void* w = p_NewtonGetUserData(raw);
+            if (!w || *(const uint32_t*)((const uint8_t*)w + boff::kUniqueID) != id) continue;
+            if (!checkNear) { *outResult = true; return true; }
+            std::lock_guard<std::mutex> lk(g_stateMutex);
+            if (!g_lastHands[h].valid) continue;
+            float dx = g_lastHands[h].palmPos[0] - g_lastHeadW[0];
+            float dy = g_lastHands[h].palmPos[1] - g_lastHeadW[1];
+            float dz = g_lastHands[h].palmPos[2] - g_lastHeadW[2];
+            if (dx*dx + dy*dy + dz*dz <= (0.28f * scale)*(0.28f * scale) && std::fabs(dy) <= 0.22f * scale) {
+                *outResult = true; return true;
+            }
+        }
+        *outResult = false;
+        return true;
+    }
+
+    return false;
+}
+
+bool HandleGuidePhoneToken(void* script, const char* fn) {
+    if (!fn || !g_cb.setScriptReturnVec3) return false;
+    std::lock_guard<std::mutex> lk(g_stateMutex);
+    if (!g_phoneActive || !g_phonePending || !g_lastHands[1].valid) {
+        g_phoneGuideMask = 0;
+        return false;
+    }
+    if (std::strcmp(fn, "PHONE") == 0) {
+        for (int r = 0; r < 3; ++r)
+            for (int c = 0; c < 3; ++c)
+                g_phoneGuideRows[r][c] = g_lastHands[1].palmRotRM[r*3 + c];
+        g_phoneGuideMask = 7u;
+        g_cb.setScriptReturnVec3(script, g_lastHands[1].palmPos);
+        return true;
+    }
+    int row = (std::strcmp(fn, "PHONE_ROW0") == 0) ? 0
+            : (std::strcmp(fn, "PHONE_ROW1") == 0) ? 1
+            : (std::strcmp(fn, "PHONE_ROW2") == 0) ? 2 : -1;
+    if (row >= 0 && (g_phoneGuideMask & (1u << row))) {
+        g_phoneGuideMask &= ~(1u << row);
+        g_cb.setScriptReturnVec3(script, g_phoneGuideRows[row]);
+        return true;
+    }
     return false;
 }
 
@@ -816,8 +1119,9 @@ bool InstallHooks(const HostCallbacks& cb, LogFn logFn) {
     p_EntOnInteract   = (PFN_EntOnInteract)dlsym(RTLD_DEFAULT, "_ZN10iLuxEntity10OnInteractEiPN3hpl12iPhysicsBodyERKNS0_8cVector3IfEERKSs");
     p_EntCanInteract  = (PFN_EntCanInteract)dlsym(RTLD_DEFAULT, "_ZN10iLuxEntity11CanInteractEiPN3hpl12iPhysicsBodyE");
     p_EntInteractDis  = (PFN_EntInteractDis)dlsym(RTLD_DEFAULT, "_ZN10iLuxEntity22GetInteractionDisabledEv");
-    p_NewtonGetMatrix = (PFN_NewtonGetMatrix)dlsym(RTLD_DEFAULT, "NewtonBodyGetMatrix");
-    p_NewtonGetAABB   = (PFN_NewtonGetAABB)dlsym(RTLD_DEFAULT, "NewtonBodyGetAABB");
+    p_NewtonGetMatrix   = (PFN_NewtonGetMatrix)dlsym(RTLD_DEFAULT, "NewtonBodyGetMatrix");
+    p_NewtonGetAABB     = (PFN_NewtonGetAABB)dlsym(RTLD_DEFAULT, "NewtonBodyGetAABB");
+    p_NewtonGetUserData = (PFN_NewtonGetUserData)dlsym(RTLD_DEFAULT, "NewtonBodyGetUserData");
 
     bool okProp = PatchVtableSlot("_ZTV8cLuxProp", "_ZN8cLuxProp11GetMainBodyEv",
                                   (void*)d_PropGetMainBody, (void**)&o_PropGetMainBody);
