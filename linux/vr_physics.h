@@ -27,6 +27,10 @@ int Tick(const bool handValid[2],
 // match Windows authored grips from source/authored_grips_el.inc.
 void NoteFocusedEntityName(const char* name);
 
+// Register script-owned authored grip profile for a specific body/owner (VRCOMFORT/GRIPMODEL).
+void RegisterGripProfile(const void* rawNewton, void* owner, const char* profile);
+void ClearGripProfiles();
+
 // Returns true if a physics body is currently latched and carried by the VR hand(s).
 bool IsHolding();
 const void* GetHeldBody(int hand = -1);
@@ -36,6 +40,7 @@ bool IsBodyHeld(const void* rawNewton);
 bool ForceLatchBody(int hand, const void* rawNewton, const float handPos[3],
                     const float handRotRM[9], const char* itemName);
 void ReleaseBody(const void* rawNewton);
+void ReleaseHand(int hand);
 
 // If hand (0=left, 1=right) is holding the body, writes finger curl (0..1) around it
 // (using authored grip curls from source/authored_grips_el.inc when available).

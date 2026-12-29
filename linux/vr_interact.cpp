@@ -1,4 +1,5 @@
 #include "vr_interact.h"
+#include "vr_inventory.h"
 #include "inline_hook.h"
 
 #include <algorithm>
@@ -227,6 +228,7 @@ static void RecordMainBodyCapture(void* entity, void* bodyWrapper) {
         g_phoneRaw = raw;
         g_phoneWrapper = bodyWrapper;
     }
+    vrinv::OnMainBodyCaptured(entity, bodyWrapper, raw);
     if (g_captureArmed.load(std::memory_order_acquire)) {
         g_captured = { entity, bodyWrapper, raw };
         g_capturedValid = (raw != nullptr);

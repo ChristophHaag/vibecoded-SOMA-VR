@@ -3,6 +3,7 @@
 #include "vr_hands.h"
 #include "vr_hud.h"
 #include "vr_interact.h"
+#include "vr_inventory.h"
 #include "vr_mirror.h"
 #include "vr_physics.h"
 #include "vr_smaa.h"
@@ -875,12 +876,18 @@ static void d_LoadResDirs(void* resources, const void* fileStr, bool addMain, bo
         "core/shaders/hpsl/game_edge_glow.hpsl",
         "script/agents/Agent_SwimBot.hps",
         "script/areas/Area_InteractAux.hps",
+        "script/areas/Area_Sticky.hps",
         "script/base/InputHandler.hps",
         "script/custom_depth/agent_construct_theta.hps",
         "script/custom_depth/agent_flesher.hps",
         "script/custom_depth/agent_roomba.hps",
         "script/custom_depth/agent_swimbot_leviathan.hps",
+        "script/custom_depth/helper_custom_depth.hps",
         "script/custom_depth/helper_custom_depth_imgui/helper_imgui_options.hps",
+        "script/custom_depth/prop_catherine_tool.hps",
+        "script/custom_depth/prop_omnitool_panel.hps",
+        "script/custom_depth/prop_omnitool_slot.hps",
+        "script/custom_depth/vr_omni_authored_callbacks.hps",
         "script/effects/Effect_ChromaticAberration.hps",
         "script/effects/Effect_ImageTrail.hps",
         "script/effects/Effect_LensDistortion.hps",
@@ -906,6 +913,7 @@ static void d_LoadResDirs(void* resources, const void* fileStr, bool addMain, bo
         "script/modules/MenuHandler.hps",
         "script/modules/PlayerEnergyHandler.hps",
         "script/modules/PlayerHandsHandler.hps",
+        "script/modules/PlayerToolHandler.hps",
         "script/player/MoveState_Normal.hps",
         "script/player/Player.hps",
         "script/player/PlayerState_Conversation.hps",
@@ -918,15 +926,19 @@ static void d_LoadResDirs(void* resources, const void* fileStr, bool addMain, bo
         "script/player/PlayerState_InteractiveCameraAnimation.hps",
         "script/props/Prop_Button.hps",
         "script/props/Prop_EnergySource.hps",
+        "script/props/Prop_Grab.hps",
         "script/props/Prop_HandheldTerminal.hps",
         "script/props/Prop_LevelDoor.hps",
         "script/props/Prop_Lever.hps",
         "script/props/Prop_MovingButton.hps",
         "script/props/Prop_PhysicsSlideDoor.hps",
+        "script/props/Prop_Push.hps",
         "script/props/Prop_Readable.hps",
         "script/props/Prop_SwingDoor.hps",
         "script/props/Prop_Tear.hps",
         "script/props/Prop_Terminal.hps",
+        "script/props/Prop_Tool.hps",
+        "script/props/Prop_VRTracerCap.hps",
         "script/props/Prop_Wheel.hps",
         "entities/oceanbottom/tech/02_04_computer_relaystation/02_04_computer_relaystation_screen.ent",
         "entities/oceanbottom/tech/computer_panels_overgrown/computer_panel_medium_overgrown_GUI.ent",
@@ -937,6 +949,34 @@ static void d_LoadResDirs(void* resources, const void* fileStr, bool addMain, bo
         "entities/shipwreck/tech/computer_cargo_terminal/computer_cargo_terminal.ent",
         "entities/soma_vr/guidance/guide.dds",
         "entities/soma_vr/guidance/guide.mat",
+        "entities/soma_vr/s26c/tracer_cap.ent",
+        "entities/soma_vr/s26f/hand_deepsea_left.dae",
+        "entities/soma_vr/s26f/hand_deepsea_left.msh",
+        "entities/soma_vr/s26f/hand_deepsea_mutilated_left.dae",
+        "entities/soma_vr/s26f/hand_deepsea_mutilated_left.msh",
+        "entities/soma_vr/s26f/hand_deepsea_mutilated_right.dae",
+        "entities/soma_vr/s26f/hand_deepsea_mutilated_right.msh",
+        "entities/soma_vr/s26f/hand_deepsea_right.dae",
+        "entities/soma_vr/s26f/hand_deepsea_right.msh",
+        "entities/soma_vr/s26f/hand_diving_left.dae",
+        "entities/soma_vr/s26f/hand_diving_left.msh",
+        "entities/soma_vr/s26f/hand_diving_right.dae",
+        "entities/soma_vr/s26f/hand_diving_right.msh",
+        "entities/soma_vr/s26f/hand_human_left.dae",
+        "entities/soma_vr/s26f/hand_human_left.msh",
+        "entities/soma_vr/s26f/hand_human_right.dae",
+        "entities/soma_vr/s26f/hand_human_right.msh",
+        "entities/soma_vr/s26f/hands_deepsea.dds",
+        "entities/soma_vr/s26f/hands_deepsea.mat",
+        "entities/soma_vr/s26f/hands_deepsea_mutilated.dds",
+        "entities/soma_vr/s26f/hands_deepsea_mutilated.mat",
+        "entities/soma_vr/s26f/hands_diving.dds",
+        "entities/soma_vr/s26f/hands_diving.mat",
+        "entities/soma_vr/s26f/hands_human_skin.dds",
+        "entities/soma_vr/s26f/hands_human_skin.mat",
+        "entities/soma_vr/s26f/wrist_cap.dds",
+        "entities/soma_vr/s26f/wrist_cap.mat",
+        "entities/vr/PanelChip_Physical.ent",
         "entities/station/gameplay/omnitool/brainchip.ent",
         "entities/station/lab/beaker/lab_env.dds",
         "entities/station/lab/beaker_large_w_algae/lab_env.dds",
@@ -1354,6 +1394,7 @@ static bool d_RunGlobalFunc(void* script, const void* objStr, const void* clsStr
             {
                 bool handledRes = false;
                 if (vrinteract::HandleToken(script, obj, cls, fn, &handledRes)) return handledRes;
+                if (vrinv::HandleToken(obj, cls, fn, &handledRes)) return handledRes;
             }
             if (std::strcmp(obj, "VRAUDIO") == 0) {
                 if (std::strcmp(fn, "ACTIVE") == 0) return S26AudioStatus() > 0;
@@ -2399,6 +2440,29 @@ static void d_RenderViewport(void* scene, void* viewport, float frameTime, uint3
                 }
                 const float headW[3] = { g_hmdCamMatrix[3], g_hmdCamMatrix[7], g_hmdCamMatrix[11] };
                 vrinteract::Tick(hs, headW, pullDt);
+
+                // Tick physical Omni-Tool / key-item shoulder holsters + VROMNIRECALL
+                vrinv::HandFrame ih[2]{};
+                for (int h = 0; h < 2; ++h) {
+                    if (!gripValid[h]) continue;
+                    ih[h].valid = true;
+                    ih[h].localPos[0] = in.handPose[h].position.x;
+                    ih[h].localPos[1] = in.handPose[h].position.y;
+                    ih[h].localPos[2] = in.handPose[h].position.z;
+                    std::memcpy(ih[h].worldPos, gripPos[h], sizeof(ih[h].worldPos));
+                    std::memcpy(ih[h].worldRotRM, gripRot[h], sizeof(ih[h].worldRotRM));
+                    ih[h].grip = (h == 0) ? in.gripL : in.gripR;
+                }
+                float headLocal[3] = {
+                    0.5f * (g_xr.View(0).pose.position.x + g_xr.View(1).pose.position.x),
+                    0.5f * (g_xr.View(0).pose.position.y + g_xr.View(1).pose.position.y),
+                    0.5f * (g_xr.View(0).pose.position.z + g_xr.View(1).pose.position.z)
+                };
+                float torsoYaw = 0.0f;
+                vrcomfort::GetTorsoYaw(&torsoYaw);
+                int recallSrc = g_bindMap[6];
+                bool recallBtn = (recallSrc >= 0 && recallSrc < 14) ? in.rawBtn[recallSrc] : false;
+                vrinv::Tick(ih, headLocal, torsoYaw, headW, recallBtn, NowSec());
             }
 
             // Sample real SOMA scene lighting at each tracked hand for natural shading.
@@ -2727,6 +2791,7 @@ static void InstallEngineHooks() {
             if (!entering) {
                 g_outlineEntity = nullptr;
                 vrhud::ResetWorldRefs();
+                vrinv::ResetMapState("MapDestroy");
             } else {
                 g_handFamilyRefreshPending = true;
             }
@@ -2753,6 +2818,27 @@ static void InstallEngineHooks() {
         cb.getPlayerState   = []() -> int  { return g_playerState.load(std::memory_order_relaxed); };
         cb.getWorldScale    = []() -> float { return g_worldScale; };
         vrinteract::InstallHooks(cb, Log);
+
+        vrinv::HostCallbacks icb{};
+        icb.runGlobalFunc       = cb.runGlobalFunc;
+        icb.pulseHaptic         = cb.pulseHaptic;
+        icb.markHintNear        = cb.markHintNear;
+        icb.forceLatchBody      = cb.forceLatchBody;
+        icb.releaseBody         = cb.releaseBody;
+        icb.getHeldBody         = cb.getHeldBody;
+        icb.registerGripProfile = [](const void* raw, void* owner, const char* prof) {
+            vrphys::RegisterGripProfile(raw, owner, prof);
+        };
+        icb.clearGripProfiles   = []() { vrphys::ClearGripProfiles(); };
+        icb.inShoulderSlot      = [](int hand, const float hp[3], float yaw, const float handP[3], float sc) -> bool {
+            return vrcomfort::InShoulderSlot(hand, hp, yaw, handP, sc);
+        };
+        icb.isGameplayVR        = cb.isGameplayVR;
+        icb.isPaused            = cb.isPaused;
+        icb.isCutsceneHidden    = cb.isCutsceneHidden;
+        icb.getPlayerState      = cb.getPlayerState;
+        icb.getWorldScale       = cb.getWorldScale;
+        vrinv::Init(icb, Log);
     }
 
     if (const char* am = getenv("HPL3VR_AUDIO_MODE")) {
@@ -3194,15 +3280,14 @@ static void UpdateControllerInput() {
         bool headFlashKey = false;
         if (s_headFlashPulse > 0) { --s_headFlashPulse; headFlashKey = true; }
 
-        // Shoulder holster zone (shared source/shoulder_geometry_fy.inc):
-        // 7% haptic readiness buzz when hand enters left/right shoulder slot;
-        // grip press at shoulder opens quick inventory / Omni-Tool (Tab).
+        // Shoulder holster quick-inventory fallback (Tab) ONLY when no physical Omni-Tool/key-item
+        // is actively managed by vrinv's physical shoulder stow/retrieve.
         static bool   s_inShoulderPrev[2] = {false, false};
         static bool   s_shoulderGripPrev[2] = {false, false};
         static double s_shoulderBuzzTime[2] = {0.0, 0.0};
         static double s_shoulderCooldown = 0.0;
         static int    s_shoulderTabPulse = 0;
-        if (g_cfg.shoulderHolster && !inTerminal && !inRead && !inZoom &&
+        if (g_cfg.shoulderHolster && !vrinv::HasAnyHolsterItem() && !inTerminal && !inRead && !inZoom &&
             g_xr.View(0).valid && g_xr.View(1).valid) {
             float headPos[3] = {
                 0.5f * (g_xr.View(0).pose.position.x + g_xr.View(1).pose.position.x),
