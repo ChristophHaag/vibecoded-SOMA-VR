@@ -123,11 +123,14 @@ static std::atomic<uint32_t> g_recallResult{0}; // 0=idle, 1=pending, 2=done, 3=
 static bool                  g_recallCommitting = false;
 static bool                  g_recallBtnArmed = false;
 
-// Shoulder gesture tracking
-static bool   g_prevInSlot[2] = {false, false};
-static bool   g_prevGrip[2]   = {false, false};
-static bool   g_prevGrab[2]   = {false, false};
-static double g_lastBuzz[2]   = {0.0, 0.0};
+// Shoulder gesture tracking (with Windows s26fw 120ms stow-release grace window)
+static bool        g_prevInSlot[2] = {false, false};
+static bool        g_prevGrip[2]   = {false, false};
+static bool        g_prevGrab[2]   = {false, false};
+static const void* g_stowReadyBody[2] = {nullptr, nullptr};
+static int         g_stowReadySlot[2] = {-1, -1};
+static double      g_stowReadyAt[2]   = {0.0, 0.0};
+static double      g_lastBuzz[2]   = {0.0, 0.0};
 static double g_lastActionSec = 0.0;
 static float  g_lastHeadW[3]  = {};
 static HandFrame g_lastHands[2]{};
@@ -356,11 +359,12 @@ bool Tick(const HandFrame hands[2], const float headLocalPos[3], float torsoYaw,
     bool consumedShoulder = false;
     if ((pState == 0 || pState == 1) && g_cb.inShoulderSlot && headLocalPos) {
         for (int h = 0; h < 2; ++h) {
-            if (!hands[h].valid) { g_prevInSlot[h] = false; g_prevGrip[h] = false; continue; }
-            const bool inLeftSlot  = g_cb.inShoulderSlot(0, headLocalPos, torsoYaw, hands[h].localPos, scale);
-            const bool inRightSlot = g_cb.inShoulderSlot(1, headLocalPos, torsoYaw, hands[h].localPos, scale);
-            const int slot = inRightSlot ? 1 : (inLeftSlot ? 0 : -1);
-            const bool gripNow  = (hands[h].grip > 0.60f);
+            if (!hands[h].valid) {
+                g_prevInSlot[h] = false; g_prevGrip[h] = false; g_prevGrab[h] = false;
+                g_stowReadyBody[h] = nullptr; g_stowReadySlot[h] = -1;
+                continue;
+            }
+            const bool gripNow  = (hands[h].grip > 0.55f);
             const bool gripRise = gripNow && !g_prevGrip[h];
             g_prevGrip[h] = gripNow;
             const bool grabNow  = gripNow || (hands[h].trigger > 0.35f);
@@ -380,32 +384,67 @@ bool Tick(const HandFrame hands[2], const float headLocalPos[3], float torsoYaw,
                 for (const auto& it : g_inv) if (it.used && it.stowed) { hasStowedKey = true; break; }
             }
 
+            // Use Windows wider s26fz_deposit_score when holding a stowable item,
+            // and tighter s26fy_slot_score when reaching empty-handed to draw.
+            const bool holdingStowable = isHoldingOmni || isHoldingKey;
+            const bool inLeftSlot  = g_cb.inShoulderSlot(0, headLocalPos, torsoYaw, hands[h].localPos, scale, holdingStowable);
+            const bool inRightSlot = g_cb.inShoulderSlot(1, headLocalPos, torsoYaw, hands[h].localPos, scale, holdingStowable);
+            const int  slot = inRightSlot ? 1 : (inLeftSlot ? 0 : -1);
+
+            // Track 120ms stow-ready grace window (matching source/shoulder_gestures_fw.inc s26fw_stow_update)
+            if (isHoldingOmni && inRightSlot) {
+                g_stowReadyBody[h] = heldBody;
+                g_stowReadySlot[h] = 1;
+                g_stowReadyAt[h]   = nowSec;
+            } else if (isHoldingKey && inLeftSlot) {
+                g_stowReadyBody[h] = heldBody;
+                g_stowReadySlot[h] = 0;
+                g_stowReadyAt[h]   = nowSec;
+            } else if (!heldBody || g_stowReadyBody[h] != heldBody || (nowSec - g_stowReadyAt[h]) > 0.14) {
+                if (!grabFall) {
+                    g_stowReadyBody[h] = nullptr;
+                    g_stowReadySlot[h] = -1;
+                }
+            }
+
             // Readiness buzz (7%) when eligible for stow or retrieve
             const bool readyStow = (slot == 1 && isHoldingOmni) || (slot == 0 && isHoldingKey);
             const bool readyDraw = (!heldBody) && ((slot == 1 && hasStowedOmni) || (slot == 0 && hasStowedKey));
             if ((readyStow || readyDraw) && (!g_prevInSlot[h] || (nowSec - g_lastBuzz[h]) > 0.14)) {
-                if (g_cb.pulseHaptic) g_cb.pulseHaptic(h, 0.07f, 0.025f);
+                if (g_cb.pulseHaptic) g_cb.pulseHaptic(h, 0.08f, 0.025f);
                 g_lastBuzz[h] = nowSec;
             }
             g_prevInSlot[h] = (slot >= 0);
 
-            if ((nowSec - g_lastActionSec) < 0.35) continue;
+            if ((nowSec - g_lastActionSec) < 0.30) continue;
 
-            // Stow on release inside shoulder slot (whether held by Grip or Trigger)
-            if (grabFall && slot == 1 && isHoldingOmni && g_cb.runGlobalFunc) {
-                if (g_cb.releaseBody) g_cb.releaseBody(heldBody);
+            // Stow on release inside shoulder slot (or within 140ms grace window after exiting)
+            const bool stowGraceOk = g_stowReadyBody[h] && (nowSec - g_stowReadyAt[h]) <= 0.14;
+            const bool stowOmniNow = grabFall && ((slot == 1 && isHoldingOmni) ||
+                                                  (stowGraceOk && g_stowReadySlot[h] == 1 && g_stowReadyBody[h] == g_omniRaw));
+            const bool stowKeyNow  = grabFall && ((slot == 0 && isHoldingKey) ||
+                                                  (stowGraceOk && g_stowReadySlot[h] == 0 && FindInvBody(g_stowReadyBody[h]) != nullptr));
+
+            if (stowOmniNow && g_cb.runGlobalFunc) {
+                const void* bodyToStow = heldBody ? heldBody : g_stowReadyBody[h];
+                g_stowReadyBody[h] = nullptr; g_stowReadySlot[h] = -1;
+                if (bodyToStow && g_cb.releaseBody) g_cb.releaseBody(bodyToStow);
                 if (g_cb.runGlobalFunc("PlayerToolHandler", "", "_Global_VROmniShoulderStoreOwned")) {
-                    if (g_cb.pulseHaptic) g_cb.pulseHaptic(h, 0.40f, 0.035f);
+                    if (g_cb.pulseHaptic) g_cb.pulseHaptic(h, 0.45f, 0.040f);
+                    if (g_log) g_log("VR inventory: stowed Omni-Tool '%s' into right shoulder (hand %d)", g_omniName, h);
                     g_lastActionSec = nowSec;
                     consumedShoulder = true;
                 }
-            } else if (grabFall && slot == 0 && isHoldingKey && g_cb.runGlobalFunc) {
-                g_stowSelectBody = heldBody;
-                if (g_cb.releaseBody) g_cb.releaseBody(heldBody);
+            } else if (stowKeyNow && g_cb.runGlobalFunc) {
+                const void* bodyToStow = heldBody ? heldBody : g_stowReadyBody[h];
+                g_stowReadyBody[h] = nullptr; g_stowReadySlot[h] = -1;
+                g_stowSelectBody = bodyToStow;
+                if (bodyToStow && g_cb.releaseBody) g_cb.releaseBody(bodyToStow);
                 bool ok = g_cb.runGlobalFunc("PlayerToolHandler", "cScrPlayerToolHandler", "_Global_VRShoulderStoreTool");
                 g_stowSelectBody = nullptr;
                 if (ok) {
-                    if (g_cb.pulseHaptic) g_cb.pulseHaptic(h, 0.40f, 0.035f);
+                    if (g_cb.pulseHaptic) g_cb.pulseHaptic(h, 0.45f, 0.040f);
+                    if (g_log) g_log("VR inventory: stowed key item into left shoulder (hand %d)", h);
                     g_lastActionSec = nowSec;
                     consumedShoulder = true;
                 }
@@ -416,10 +455,11 @@ bool Tick(const HandFrame hands[2], const float headLocalPos[3], float torsoYaw,
                     const void* omniBody = nullptr;
                     char omniNm[192] = {};
                     { std::lock_guard<std::mutex> lk(g_mu); omniBody = g_omniRaw; CopyStr(omniNm, sizeof(omniNm), g_omniName); }
-                    if (omniBody && g_cb.forceLatchBody) {
+                    if (omniBody && g_cb.forceLatchBody && !IsBodyHeldByAnyHand(omniBody)) {
                         g_cb.forceLatchBody(h, omniBody, hands[h].worldPos, hands[h].worldRotRM, omniNm[0] ? omniNm : "OmniTool");
-                        if (g_cb.pulseHaptic) g_cb.pulseHaptic(h, 0.40f, 0.035f);
+                        if (g_cb.pulseHaptic) g_cb.pulseHaptic(h, 0.45f, 0.040f);
                     }
+                    if (g_log) g_log("VR inventory: drew Omni-Tool '%s' from right shoulder (hand %d)", omniNm, h);
                     g_lastActionSec = nowSec;
                     consumedShoulder = true;
                 }
@@ -427,6 +467,7 @@ bool Tick(const HandFrame hands[2], const float headLocalPos[3], float torsoYaw,
                 g_retrieveHandPending = h;
                 g_retrieveExpireSec = nowSec + 0.5;
                 if (g_cb.runGlobalFunc("PlayerToolHandler", "cScrPlayerToolHandler", "_Global_VRShoulderRetrieve")) {
+                    if (g_log) g_log("VR inventory: drew key item from left shoulder (hand %d)", h);
                     g_lastActionSec = nowSec;
                     consumedShoulder = true;
                 }

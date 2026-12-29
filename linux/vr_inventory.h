@@ -16,8 +16,8 @@ struct HostCallbacks {
     const void* (*getHeldBody)(int hand) = nullptr;
     void (*registerGripProfile)(const void* rawNewton, void* owner, const char* profile) = nullptr;
     void (*clearGripProfiles)() = nullptr;
-    bool (*inShoulderSlot)(int hand, const float headPos[3], float torsoYaw,
-                           const float handPos[3], float worldScale) = nullptr;
+    bool (*inShoulderSlot)(int slot, const float headPos[3], float torsoYaw,
+                           const float handPos[3], float worldScale, bool deposit) = nullptr;
     bool (*isGameplayVR)() = nullptr;
     bool (*isPaused)() = nullptr;
     bool (*isCutsceneHidden)() = nullptr;

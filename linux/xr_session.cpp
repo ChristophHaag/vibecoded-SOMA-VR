@@ -519,7 +519,6 @@ bool Session::CreateActions() {
         binds[nb++] = { mActB,           pathOf("/user/hand/right/input/b/click") };
         binds[nb++] = { mActX,           pathOf("/user/hand/left/input/dpad_left/click") };
         binds[nb++] = { mActY,           pathOf("/user/hand/left/input/dpad_up/click") };
-        binds[nb++] = { mActMenu,        pathOf("/user/hand/left/input/dpad_left/click") };
         binds[nb++] = { mActStickL,      pathOf("/user/hand/left/input/thumbstick/click") };
         binds[nb++] = { mActStickR,      pathOf("/user/hand/right/input/thumbstick/click") };
         binds[nb++] = { mActHandPose[0], pathOf("/user/hand/left/input/grip/pose") };
@@ -950,6 +949,10 @@ void Session::SyncInput() {
 
 void Session::RefreshInteractionProfiles() {
     if (!mSession || !mSessionRunning || !pGetCurrentProfile) return;
+    static const char* kProfNames[6] = {
+        "oculus_touch", "valve_index", "htc_vive", "wmr", "khr_simple", "valve_steam_frame"
+    };
+    int prev[2] = { mProfileIndex[0], mProfileIndex[1] };
     for (int h = 0; h < 2; ++h) {
         if (!mHandSubPath[h]) continue;
         XrInteractionProfileState st{};
@@ -961,6 +964,11 @@ void Session::RefreshInteractionProfiles() {
             }
             if (idx >= 0) mProfileIndex[h] = idx;
         }
+    }
+    if (mProfileIndex[0] != prev[0] || mProfileIndex[1] != prev[1]) {
+        Say("OpenXR active interaction profiles: L=%s (%d) R=%s (%d)",
+            (mProfileIndex[0] >= 0 && mProfileIndex[0] < 6) ? kProfNames[mProfileIndex[0]] : "unknown", mProfileIndex[0],
+            (mProfileIndex[1] >= 0 && mProfileIndex[1] < 6) ? kProfNames[mProfileIndex[1]] : "unknown", mProfileIndex[1]);
     }
 }
 
@@ -1028,11 +1036,15 @@ void Session::PollEvents() {
                     mSessionRunning = true;
                     Say("OpenXR: session RUNNING — frames are going to the headset");
                 }
+            } else if (mState == XR_SESSION_STATE_FOCUSED) {
+                RefreshInteractionProfiles();
             } else if (mState == XR_SESSION_STATE_STOPPING) {
                 pEndSession(mSession);
                 mSessionRunning = false;
                 Say("OpenXR: session stopped");
             }
+        } else if (ev.type == XR_TYPE_EVENT_DATA_INTERACTION_PROFILE_CHANGED) {
+            RefreshInteractionProfiles();
         }
         ev = {};
         ev.type = XR_TYPE_EVENT_DATA_BUFFER;

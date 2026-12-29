@@ -226,26 +226,32 @@ void LoadSettings(Settings& out, void (*logFn)(const char*, ...)) {
     }
 }
 
-bool InShoulderSlot(int hand,
-                    const float headPos[3], float headYawRad,
-                    const float handPos[3], float worldScale) {
-    if (hand < 0 || hand > 1 || !headPos || !handPos || !(worldScale > 0.1f)) return false;
-    // Transform hand delta from OpenXR LOCAL into HMD yaw-aligned torso frame (+X right, +Y up, +Z rear).
+bool InShoulderSlot(int slot,
+                    const float headPos[3], float torsoYawRad,
+                    const float handPos[3], float worldScale,
+                    bool deposit) {
+    if (slot < 0 || slot > 1 || !headPos || !handPos || !(worldScale > 0.1f)) return false;
+    // Transform hand delta from OpenXR LOCAL into torso-yaw frame (+X right, +Y up, +Z rear).
     const float dx = handPos[0] - headPos[0];
     const float dy = handPos[1] - headPos[1];
     const float dz = handPos[2] - headPos[2];
-    const float c = std::cos(headYawRad), s = std::sin(headYawRad);
+    const float c = std::cos(torsoYawRad), s = std::sin(torsoYawRad);
     const float localX =  c * dx - s * dz;
     const float localY =  dy;
     const float localZ =  s * dx + c * dz;
 
-    // Shoulder slot centers in physical metres: ~22cm lateral, ~14cm below eyes, ~10cm behind head.
-    const float slotX = (hand == 0) ? -0.22f : +0.22f;
-    const float slotY = -0.14f;
-    const float slotZ =  0.10f;
-    const float score = shoulder_geom::s26fy_slot_score(
-        localX - slotX, localY - slotY, localZ - slotZ, 0.15f);
-    (void)&shoulder_geom::s26fz_deposit_score;
+    // Exact Windows calibrated shoulder slot anchors (source/s26n.c:11706, 12050):
+    // ±21.5cm lateral, 7.0cm below eyes, 8.5cm behind head, radius 14.5cm.
+    const float slotX = (slot == 0) ? -0.215f : +0.215f;
+    const float slotY = -0.070f;
+    const float slotZ =  0.085f;
+    const float radius = 0.145f;
+    const float rx = localX - slotX;
+    const float ry = localY - slotY;
+    const float rz = localZ - slotZ;
+    const float score = deposit
+        ? shoulder_geom::s26fz_deposit_score(rx, ry, rz, radius)
+        : shoulder_geom::s26fy_slot_score(rx, ry, rz, radius);
     return score <= 1.0f;
 }
 

@@ -26,11 +26,13 @@ struct Settings {
 // Load defaults from hpl3vr_vr_settings.ini (if present), then apply HPL3VR_* env overrides.
 void LoadSettings(Settings& out, void (*logFn)(const char*, ...));
 
-// Evaluate whether hand (0=left, 1=right) is inside the Windows asymmetric shoulder holster
-// volume (shared directly from source/shoulder_geometry_fy.inc).
-bool InShoulderSlot(int hand,
-                    const float headPos[3], float headYawRad,
-                    const float handPos[3], float worldScale);
+// Evaluate whether hand is inside shoulder holster slot (0=left key items, 1=right Omni-Tool)
+// using shared Windows asymmetric ellipsoid (source/shoulder_geometry_fy.inc).
+// deposit=true uses the wider stow volume (s26fz_deposit_score); false uses draw volume (s26fy_slot_score).
+bool InShoulderSlot(int slot,
+                    const float headPos[3], float torsoYawRad,
+                    const float handPos[3], float worldScale,
+                    bool deposit = false);
 
 // Update continuous torso/shoulder heading (shared source/shoulders_core_r.inc) in LOCAL space.
 void UpdateTorsoHeading(double nowSec, unsigned int recenterEpoch, bool valid,

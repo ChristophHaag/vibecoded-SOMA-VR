@@ -1315,9 +1315,11 @@ static bool g_bindWaitRelease = false;
 static int  g_bindPropRole = -1;
 static int  g_bindPropSrc  = -1;
 static bool g_bindChanged  = false;
+static bool g_bindRole6Touched = false;
 
 static void BindSwapRole(int role, int src) {
     if (role < 0 || role >= 7 || src < 0 || src > 14) return;
+    if (role == 6) g_bindRole6Touched = true;
     int prev = g_bindMap[role];
     if (prev == src) return;
     if (src < 14) {
@@ -2661,6 +2663,37 @@ static void d_RenderViewport(void* scene, void* viewport, float frameTime, uint3
                 (in.triggerR > 0.35f) || (in.gripR > 0.45f)
             };
             vrphys::SetEnabled(true);
+
+            // Tick physical Omni-Tool / key-item shoulder holsters BEFORE vrphys::Tick so
+            // releasing Trigger/Grip inside a shoulder slot sees the held body before vrphys releases it!
+            const float headW[3] = { g_hmdCamMatrix[3], g_hmdCamMatrix[7], g_hmdCamMatrix[11] };
+            {
+                vrinv::HandFrame ih[2]{};
+                for (int h = 0; h < 2; ++h) {
+                    if (!gripValid[h]) continue;
+                    ih[h].valid = true;
+                    ih[h].localPos[0] = in.handPose[h].position.x;
+                    ih[h].localPos[1] = in.handPose[h].position.y;
+                    ih[h].localPos[2] = in.handPose[h].position.z;
+                    std::memcpy(ih[h].worldPos, gripPos[h], sizeof(ih[h].worldPos));
+                    std::memcpy(ih[h].worldRotRM, gripRot[h], sizeof(ih[h].worldRotRM));
+                    ih[h].grip    = (h == 0) ? in.gripL    : in.gripR;
+                    ih[h].trigger = (h == 0) ? in.triggerL : in.triggerR;
+                }
+                float headLocal[3] = {
+                    0.5f * (g_xr.View(0).pose.position.x + g_xr.View(1).pose.position.x),
+                    0.5f * (g_xr.View(0).pose.position.y + g_xr.View(1).pose.position.y),
+                    0.5f * (g_xr.View(0).pose.position.z + g_xr.View(1).pose.position.z)
+                };
+                const auto& hq = g_xr.View(0).pose.orientation;
+                float torsoYaw = std::atan2(2.0f * (hq.w * hq.y + hq.x * hq.z),
+                                            1.0f - 2.0f * (hq.y * hq.y + hq.x * hq.x));
+                vrcomfort::GetTorsoYaw(&torsoYaw);
+                int recallSrc = g_bindMap[6];
+                bool recallBtn = (recallSrc >= 0 && recallSrc < 14) ? in.rawBtn[recallSrc] : false;
+                vrinv::Tick(ih, headLocal, torsoYaw, headW, recallBtn, NowSec());
+            }
+
             int latchedMask = vrphys::Tick(gripValid, gripPos, gripRot, grabHeld);
 
             // Feed live world-space hand palm + index-tip poses to vrinteract (rocker/button touch, etc.)
@@ -2688,32 +2721,7 @@ static void d_RenderViewport(void* scene, void* viewport, float frameTime, uint3
                                           : (hs[h].grip * 4.0f);
                     hs[h].holding   = (vrphys::GetHeldBody(h) != nullptr);
                 }
-                const float headW[3] = { g_hmdCamMatrix[3], g_hmdCamMatrix[7], g_hmdCamMatrix[11] };
                 vrinteract::Tick(hs, headW, pullDt);
-
-                // Tick physical Omni-Tool / key-item shoulder holsters + VROMNIRECALL
-                vrinv::HandFrame ih[2]{};
-                for (int h = 0; h < 2; ++h) {
-                    if (!gripValid[h]) continue;
-                    ih[h].valid = true;
-                    ih[h].localPos[0] = in.handPose[h].position.x;
-                    ih[h].localPos[1] = in.handPose[h].position.y;
-                    ih[h].localPos[2] = in.handPose[h].position.z;
-                    std::memcpy(ih[h].worldPos, gripPos[h], sizeof(ih[h].worldPos));
-                    std::memcpy(ih[h].worldRotRM, gripRot[h], sizeof(ih[h].worldRotRM));
-                    ih[h].grip    = (h == 0) ? in.gripL    : in.gripR;
-                    ih[h].trigger = (h == 0) ? in.triggerL : in.triggerR;
-                }
-                float headLocal[3] = {
-                    0.5f * (g_xr.View(0).pose.position.x + g_xr.View(1).pose.position.x),
-                    0.5f * (g_xr.View(0).pose.position.y + g_xr.View(1).pose.position.y),
-                    0.5f * (g_xr.View(0).pose.position.z + g_xr.View(1).pose.position.z)
-                };
-                float torsoYaw = 0.0f;
-                vrcomfort::GetTorsoYaw(&torsoYaw);
-                int recallSrc = g_bindMap[6];
-                bool recallBtn = (recallSrc >= 0 && recallSrc < 14) ? in.rawBtn[recallSrc] : false;
-                vrinv::Tick(ih, headLocal, torsoYaw, headW, recallBtn, NowSec());
             }
 
             // Sample real SOMA scene lighting at each tracked hand for natural shading.
@@ -3092,8 +3100,8 @@ static void InstallEngineHooks() {
             vrphys::RegisterGripProfile(raw, owner, prof);
         };
         icb.clearGripProfiles   = []() { vrphys::ClearGripProfiles(); };
-        icb.inShoulderSlot      = [](int hand, const float hp[3], float yaw, const float handP[3], float sc) -> bool {
-            return vrcomfort::InShoulderSlot(hand, hp, yaw, handP, sc);
+        icb.inShoulderSlot      = [](int slot, const float hp[3], float yaw, const float handP[3], float sc, bool deposit) -> bool {
+            return vrcomfort::InShoulderSlot(slot, hp, yaw, handP, sc, deposit);
         };
         icb.isGameplayVR        = cb.isGameplayVR;
         icb.isPaused            = cb.isPaused;
@@ -3220,22 +3228,63 @@ static void UpdateControllerInput() {
         }
     }
 
+    // On Steam Frame controllers, default Role 6 (Recall Omni-Tool) to D-Pad Down (src 8)
+    // unless the user explicitly changed or cleared Role 6 in VR Settings -> Controls.
+    const bool isSteamFrame = (g_xr.ProfileIndex(0) == 5) || (g_xr.ProfileIndex(1) == 5);
+    if (isSteamFrame && !g_bindRole6Touched && g_bindMap[6] == 14) {
+        bool used = false;
+        for (int r = 0; r < 6; ++r) if (g_bindMap[r] == 8) used = true;
+        if (!used) {
+            g_bindMap[6] = 8;
+            Log("Steam Frame detected: default Recall Omni-Tool bound to D-Pad Down (src 8)");
+        }
+    }
+
     auto roleDown = [&](int role) -> bool {
         if (role < 0 || role >= 7) return false;
         int src = g_bindMap[role];
         return (src >= 0 && src < 14) ? in.rawBtn[src] : false;
     };
+    auto extraUnmapped = [&](int src) -> bool {
+        if (src < 6 || src >= 14 || !in.rawBtn[src]) return false;
+        for (int r = 0; r < 7; ++r) if (g_bindMap[r] == src) return false;
+        return true;
+    };
 
-    // Both thumbstick clicks (or remapped Center Camera button in gameplay) recenter XR origin & menu quad.
-    bool recenter = (in.stickL && in.stickR);
+    // Role 3 (Center Camera: D-Pad Up on Frame / Left Y on Touch / Left B on Index)
+    // or L3+R3 recenters XR origin & re-anchors the floating menu quad in front of your face.
+    bool recenter = (in.stickL && in.stickR) || roleDown(3);
     if (recenter && !g_ctrlPrev.recenter) {
         g_xrOriginSet = false;
         ++g_recenterEpoch;
         g_waistCalibrated = false;
         g_menuQuadAnchored = false;
-        Log("Recentering VR origin + menu quad (L3+R3)");
+        Log("Recentering VR origin + menu quad (%s)", (in.stickL && in.stickR) ? "L3+R3" : "CenterCamera");
     }
     g_ctrlPrev.recenter = recenter;
+
+    // Role 5 (Hand Rebase: default R3, hold 1.0s) rebases VR origin/hand alignment with haptic confirmation.
+    {
+        static double s_rebaseHoldStart = 0.0;
+        static bool   s_rebaseFired     = false;
+        const bool rebaseHeld = roleDown(5) && !(in.stickL && in.stickR);
+        if (!rebaseHeld) {
+            s_rebaseHoldStart = 0.0;
+            s_rebaseFired = false;
+        } else {
+            const double now = NowSec();
+            if (s_rebaseHoldStart == 0.0) s_rebaseHoldStart = now;
+            if (!s_rebaseFired && (now - s_rebaseHoldStart) >= 1.0) {
+                s_rebaseFired = true;
+                g_xrOriginSet = false;
+                ++g_recenterEpoch;
+                g_waistCalibrated = false;
+                g_xr.PulseHaptic(0, 0.35f, 0.04f);
+                g_xr.PulseHaptic(1, 0.35f, 0.04f);
+                Log("Hand/origin rebased (Role 5 hold 1s)");
+            }
+        }
+    }
 
     // Death retry prompt: require neutral release then any fresh controller press (source/s26n.c:4857-4862).
     if (g_deathReady.load(std::memory_order_acquire)) {
@@ -3341,10 +3390,10 @@ static void UpdateControllerInput() {
             }
         }
 
-        // Right trigger or A clicks; B or Menu presses Escape.
-        syncBtn(g_ctrlPrev.lmb, (in.triggerR > 0.55f) || in.btnA, SDL_BUTTON_LEFT);
+        // Right trigger or Role 0 (Right A) clicks; Role 1 (Right B), Role 2 (Pause), or Menu presses Escape.
+        syncBtn(g_ctrlPrev.lmb, (in.triggerR > 0.55f) || roleDown(0), SDL_BUTTON_LEFT);
         syncBtn(g_ctrlPrev.rmb, (in.triggerL > 0.55f), SDL_BUTTON_RIGHT);
-        syncKey(g_ctrlPrev.esc, in.menu || in.btnB, SDL_SCANCODE_ESCAPE, SDLK_ESCAPE);
+        syncKey(g_ctrlPrev.esc, in.menu || roleDown(1) || roleDown(2) || extraUnmapped(13), SDL_SCANCODE_ESCAPE, SDLK_ESCAPE);
     } else {
         const int pState = g_playerState.load(std::memory_order_relaxed);
         const bool inTerminal = (pState == 8 || pState == 9);
@@ -3357,8 +3406,6 @@ static void UpdateControllerInput() {
         const float rawMoveY = g_swapMoveHand ? in.turnY : in.moveY;
         const float rawTurnX = g_swapMoveHand ? in.moveX : in.turnX;
         const float rawTurnY = g_swapMoveHand ? in.moveY : in.turnY;
-        const bool  sprintStick = g_swapMoveHand ? in.stickR : in.stickL;
-        const bool  crouchStick = g_swapMoveHand ? in.stickL : in.stickR;
 
         // Update optional waist tracker heading + continuous torso/shoulder heading
         // (shared source/shoulders_core_r.inc) for Body/Hip locomotion and shoulder holsters.
@@ -3723,13 +3770,16 @@ static void UpdateControllerInput() {
             QueueMouseMotion((int)g_menuCursorX, (int)g_menuCursorY, rx, ry);
         }
 
-        // Triggers, grips, and remappable VRBIND buttons (defaults: 0=A Jump, 1=B Run/Back, 2=X Pause/F, 3=Y Tab, 4=L3 Crouch/Sprint, 5=R3 Crouch).
-        // SOMA's default keyboard Crouch key is LeftControl (InputHandler.hps).
+        // Triggers, grips, remappable VRBIND roles (0=Jump/Accept, 1=Run/Back, 2=Pause,
+        // 3=CenterCamera, 4=Crouch, 5=HandRebase, 6=RecallOmni), and Steam Frame extra buttons
+        // (Right X / LB = Flashlight, Right Y / View = Inventory, RB = Secondary E, Menu = Pause).
         const bool modalBack = inTerminal || inRead || inZoom;
         const bool jumpBtn   = roleDown(0);
         const bool runBack   = roleDown(1);
-        const bool pauseBtn  = in.menu || (g_bindMap[2] != 2 && roleDown(2));
-        const bool crouchBtn = (g_bindMap[4] != 4) ? roleDown(4) : crouchStick;
+        const bool pauseBtn  = in.menu || roleDown(2) || extraUnmapped(13);
+        const bool crouchBtn = roleDown(4);
+        const bool flashBtn  = headFlashKey || extraUnmapped(10) || extraUnmapped(6);
+        const bool invBtn    = shoulderTabKey || extraUnmapped(11) || extraUnmapped(12);
         bool termTouchDown = false;
         if (inTerminal) vrinteract::GetTerminalTouchState(nullptr, &termTouchDown);
         // Right Grip outside shoulder slots & terminals also drives eAction_Interact so both
@@ -3742,20 +3792,23 @@ static void UpdateControllerInput() {
                 0.5f * (g_xr.View(0).pose.position.z + g_xr.View(1).pose.position.z)
             };
             float rh[3] = { in.handPose[1].position.x, in.handPose[1].position.y, in.handPose[1].position.z };
-            float ty = 0.0f;
+            const auto& hq = g_xr.View(0).pose.orientation;
+            float ty = std::atan2(2.0f * (hq.w * hq.y + hq.x * hq.z),
+                                  1.0f - 2.0f * (hq.y * hq.y + hq.x * hq.x));
             vrcomfort::GetTorsoYaw(&ty);
-            rightHandInShoulder = vrcomfort::InShoulderSlot(0, hp, ty, rh, g_worldScale) ||
-                                  vrcomfort::InShoulderSlot(1, hp, ty, rh, g_worldScale);
+            const bool dep = vrphys::IsHolding();
+            rightHandInShoulder = vrcomfort::InShoulderSlot(0, hp, ty, rh, g_worldScale, dep) ||
+                                  vrcomfort::InShoulderSlot(1, hp, ty, rh, g_worldScale, dep);
         }
         const bool gripInteract = !inTerminal && !rightHandInShoulder && (in.gripR > 0.55f);
-        syncBtn(g_ctrlPrev.lmb, (in.triggerR > 0.50f) || gripInteract || (inTerminal && (jumpBtn || termTouchDown)), SDL_BUTTON_LEFT);
-        syncBtn(g_ctrlPrev.rmb, (in.triggerL > 0.50f) || (modalBack && runBack), SDL_BUTTON_RIGHT);
-        syncKey(g_ctrlPrev.shift, (in.gripL > 0.50f) || sprintStick || s_dtRun || (!modalBack && g_bindMap[1] != 1 && runBack), SDL_SCANCODE_LSHIFT, SDLK_LSHIFT);
-        syncKey(g_ctrlPrev.keyE,  in.gripR > 0.50f, SDL_SCANCODE_E, SDLK_e);
+        syncBtn(g_ctrlPrev.lmb,   (in.triggerR > 0.50f) || gripInteract || (inTerminal && (jumpBtn || termTouchDown)), SDL_BUTTON_LEFT);
+        syncBtn(g_ctrlPrev.rmb,   (in.triggerL > 0.50f) || (modalBack && runBack), SDL_BUTTON_RIGHT);
+        syncKey(g_ctrlPrev.shift, (in.gripL > 0.50f) || s_dtRun || (!modalBack && runBack), SDL_SCANCODE_LSHIFT, SDLK_LSHIFT);
+        syncKey(g_ctrlPrev.keyE,  extraUnmapped(7), SDL_SCANCODE_E, SDLK_e);
         syncKey(g_ctrlPrev.space, !inTerminal && jumpBtn, SDL_SCANCODE_SPACE, SDLK_SPACE);
-        syncKey(g_ctrlPrev.lctrl, physCrouchKey || (!modalBack && (in.btnB || crouchBtn)), SDL_SCANCODE_LCTRL, SDLK_LCTRL);
-        syncKey(g_ctrlPrev.keyF,  headFlashKey || in.btnX, SDL_SCANCODE_F, SDLK_f);
-        syncKey(g_ctrlPrev.keyTab, shoulderTabKey || in.btnY, SDL_SCANCODE_TAB, SDLK_TAB);
+        syncKey(g_ctrlPrev.lctrl, physCrouchKey || (!modalBack && crouchBtn), SDL_SCANCODE_LCTRL, SDLK_LCTRL);
+        syncKey(g_ctrlPrev.keyF,  flashBtn, SDL_SCANCODE_F, SDLK_f);
+        syncKey(g_ctrlPrev.keyTab, invBtn, SDL_SCANCODE_TAB, SDLK_TAB);
         syncKey(g_ctrlPrev.esc,   pauseBtn, SDL_SCANCODE_ESCAPE, SDLK_ESCAPE);
     }
 }
