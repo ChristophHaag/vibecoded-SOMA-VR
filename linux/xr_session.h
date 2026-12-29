@@ -161,6 +161,8 @@ private:
     XrAction    mActHaptic[2]   = {XR_NULL_HANDLE, XR_NULL_HANDLE};
     XrAction    mActExtra[8]    = {}; // Steam Frame extra buttons (indices 6..13)
     bool        mExtraBound     = false;
+    XrAction    mActRestTouch[2][3] = {}; // Per-group capacitive touch: [hand][0=thumb,1=index,2=grip]
+    uint32_t    mRestBindings   = 0;      // bit0=Steam Frame, bit1=Valve Index
     bool        mActionsAttached = false;
 
     // Optional extensions & trackers
@@ -185,14 +187,19 @@ private:
     XrPath mHandSubPath[2] = {};
     int    mProfileIndex[2] = {0, 0};
 
-    // Finger rest calibration (source/finger_reset_ea.inc)
+    // Finger rest calibration: manual FTRESET (source/finger_reset_ea.inc) +
+    // automatic per-group capacitive rest learning (source/frame_rest_dl.inc + frame_rest_dz.inc).
     uint32_t mFtResetState = 0;
     uint32_t mFtResetCountdown = 5;
     int64_t  mFtResetStart = 0, mFtStableStart = 0, mFtResetLast = 0;
     float    mFtRestMin[2][5] = {}, mFtRestMax[2][5] = {}, mFtRestSum[2][5] = {};
     uint32_t mFtRestCount = 0;
     bool     mFtRestLearned[2][5] = {};
+    bool     mFtRestManual[2][5]  = {};
     float    mFtRestRef[2][5] = {};
+    float    mFtAutoCand[2][5] = {};
+    int64_t  mFtAutoSince[2][5] = {};
+    int64_t  mFtAutoLast[2][5]  = {};
 
     PFN_xrGetInstanceProcAddr             xrGetInstanceProcAddr_ = nullptr;
     PFN_xrEnumerateInstanceExtensionProperties pEnumInstanceExts = nullptr;

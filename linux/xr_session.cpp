@@ -446,30 +446,77 @@ bool Session::CreateActions() {
                 binds, (uint32_t)(sizeof(binds) / sizeof(binds[0])));
     }
 
-    // Valve Index controllers
+    // Per-group capacitive rest-touch actions (matching source/frame_dg.inc + controller_rest_ee.inc)
+    bool restActionsOk = true;
     {
-        const XrActionSuggestedBinding binds[] = {
-            { mActMove,        pathOf("/user/hand/left/input/thumbstick") },
-            { mActTurn,        pathOf("/user/hand/right/input/thumbstick") },
-            { mActTriggerL,    pathOf("/user/hand/left/input/trigger/value") },
-            { mActTriggerR,    pathOf("/user/hand/right/input/trigger/value") },
-            { mActGripL,       pathOf("/user/hand/left/input/squeeze/value") },
-            { mActGripR,       pathOf("/user/hand/right/input/squeeze/value") },
-            { mActA,           pathOf("/user/hand/right/input/a/click") },
-            { mActB,           pathOf("/user/hand/right/input/b/click") },
-            { mActX,           pathOf("/user/hand/left/input/a/click") },
-            { mActY,           pathOf("/user/hand/left/input/b/click") },
-            { mActStickL,      pathOf("/user/hand/left/input/thumbstick/click") },
-            { mActStickR,      pathOf("/user/hand/right/input/thumbstick/click") },
-            { mActHandPose[0], pathOf("/user/hand/left/input/grip/pose") },
-            { mActHandPose[1], pathOf("/user/hand/right/input/grip/pose") },
-            { mActAimPose[0],  pathOf("/user/hand/left/input/aim/pose") },
-            { mActAimPose[1],  pathOf("/user/hand/right/input/aim/pose") },
-            { mActHaptic[0],   pathOf("/user/hand/left/output/haptic") },
-            { mActHaptic[1],   pathOf("/user/hand/right/output/haptic") },
+        static const char* kRestNames[2][3] = {
+            {"left_frame_thumb_touch",  "left_frame_index_touch",  "left_frame_grip_touch"},
+            {"right_frame_thumb_touch", "right_frame_index_touch", "right_frame_grip_touch"}
         };
-        suggest("/interaction_profiles/valve/index_controller",
-                binds, (uint32_t)(sizeof(binds) / sizeof(binds[0])));
+        for (int h = 0; h < 2 && restActionsOk; ++h) {
+            for (int g = 0; g < 3 && restActionsOk; ++g) {
+                if (!mkAct(kRestNames[h][g], kRestNames[h][g], XR_ACTION_TYPE_BOOLEAN_INPUT, &mActRestTouch[h][g])) {
+                    restActionsOk = false;
+                }
+            }
+        }
+    }
+
+    // Valve Index controllers (with optional S26EE capacitive rest contact bindings)
+    {
+        XrActionSuggestedBinding binds[28];
+        uint32_t nb = 0;
+        binds[nb++] = { mActMove,        pathOf("/user/hand/left/input/thumbstick") };
+        binds[nb++] = { mActTurn,        pathOf("/user/hand/right/input/thumbstick") };
+        binds[nb++] = { mActTriggerL,    pathOf("/user/hand/left/input/trigger/value") };
+        binds[nb++] = { mActTriggerR,    pathOf("/user/hand/right/input/trigger/value") };
+        binds[nb++] = { mActGripL,       pathOf("/user/hand/left/input/squeeze/value") };
+        binds[nb++] = { mActGripR,       pathOf("/user/hand/right/input/squeeze/value") };
+        binds[nb++] = { mActA,           pathOf("/user/hand/right/input/a/click") };
+        binds[nb++] = { mActB,           pathOf("/user/hand/right/input/b/click") };
+        binds[nb++] = { mActX,           pathOf("/user/hand/left/input/a/click") };
+        binds[nb++] = { mActY,           pathOf("/user/hand/left/input/b/click") };
+        binds[nb++] = { mActStickL,      pathOf("/user/hand/left/input/thumbstick/click") };
+        binds[nb++] = { mActStickR,      pathOf("/user/hand/right/input/thumbstick/click") };
+        binds[nb++] = { mActHandPose[0], pathOf("/user/hand/left/input/grip/pose") };
+        binds[nb++] = { mActHandPose[1], pathOf("/user/hand/right/input/grip/pose") };
+        binds[nb++] = { mActAimPose[0],  pathOf("/user/hand/left/input/aim/pose") };
+        binds[nb++] = { mActAimPose[1],  pathOf("/user/hand/right/input/aim/pose") };
+        binds[nb++] = { mActHaptic[0],   pathOf("/user/hand/left/output/haptic") };
+        binds[nb++] = { mActHaptic[1],   pathOf("/user/hand/right/output/haptic") };
+        const uint32_t baseCount = nb;
+        bool indexRestAdded = false;
+        if (restActionsOk) {
+            static const char* kIdxTouch[2][5] = {
+                {"/user/hand/left/input/thumbstick/touch", "/user/hand/left/input/trackpad/touch",
+                 "/user/hand/left/input/a/touch", "/user/hand/left/input/b/touch", "/user/hand/left/input/trigger/touch"},
+                {"/user/hand/right/input/thumbstick/touch", "/user/hand/right/input/trackpad/touch",
+                 "/user/hand/right/input/a/touch", "/user/hand/right/input/b/touch", "/user/hand/right/input/trigger/touch"}
+            };
+            indexRestAdded = true;
+            for (int h = 0; h < 2 && indexRestAdded; ++h) {
+                for (int k = 0; k < 5; ++k) {
+                    XrPath pt = pathOf(kIdxTouch[h][k]);
+                    if (!pt) { indexRestAdded = false; nb = baseCount; break; }
+                    binds[nb++] = { mActRestTouch[h][k == 4 ? 1 : 0], pt };
+                }
+            }
+        }
+        XrInteractionProfileSuggestedBinding sb{};
+        sb.type = XR_TYPE_INTERACTION_PROFILE_SUGGESTED_BINDING;
+        sb.interactionProfile = pathOf("/interaction_profiles/valve/index_controller");
+        sb.suggestedBindings = binds;
+        sb.countSuggestedBindings = nb;
+        XrResult ir = pSuggestBindings(mInstance, &sb);
+        if (XR_SUCCEEDED(ir) && indexRestAdded) {
+            mRestBindings |= 2u;
+        } else if (XR_FAILED(ir) && indexRestAdded) {
+            sb.countSuggestedBindings = baseCount;
+            ir = pSuggestBindings(mInstance, &sb);
+        }
+        Say("  suggest bindings %-46s -> %s (%d, restTouch=%d)",
+            "/interaction_profiles/valve/index_controller",
+            XR_SUCCEEDED(ir) ? "OK" : "skipped", (int)ir, (mRestBindings & 2u) ? 1 : 0);
     }
 
     // Fallback KHR simple controller
@@ -507,7 +554,7 @@ bool Session::CreateActions() {
                 break;
             }
         }
-        XrActionSuggestedBinding binds[28];
+        XrActionSuggestedBinding binds[48];
         uint32_t nb = 0;
         binds[nb++] = { mActMove,        pathOf("/user/hand/left/input/thumbstick") };
         binds[nb++] = { mActTurn,        pathOf("/user/hand/right/input/thumbstick") };
@@ -527,8 +574,29 @@ bool Session::CreateActions() {
         binds[nb++] = { mActAimPose[1],  pathOf("/user/hand/right/input/aim/pose") };
         binds[nb++] = { mActHaptic[0],   pathOf("/user/hand/left/output/haptic") };
         binds[nb++] = { mActHaptic[1],   pathOf("/user/hand/right/output/haptic") };
+        const uint32_t baseCount = nb;
         if (okExtra) {
             for (int k = 0; k < 8; ++k) binds[nb++] = { mActExtra[k], pathOf(kExtraPaths[k]) };
+        }
+        const uint32_t extraCount = nb;
+        // Per-group capacitive touch release (matching source/frame_dg.inc)
+        bool frameRestAdded = false;
+        if (restActionsOk) {
+            static const char* kTouch[2][10] = {
+                {"squeeze","trigger","bumper","thumbstick","dpad_up","dpad_down","dpad_left","dpad_right","view","system"},
+                {"squeeze","trigger","bumper","thumbstick","a","b","x","y","menu","system"}
+            };
+            frameRestAdded = true;
+            for (int h = 0; h < 2 && frameRestAdded; ++h) {
+                for (int k = 0; k < 10; ++k) {
+                    char path[96];
+                    std::snprintf(path, sizeof(path), "/user/hand/%s/input/%s/touch",
+                                  h ? "right" : "left", kTouch[h][k]);
+                    XrPath pt = pathOf(path);
+                    if (!pt) { frameRestAdded = false; nb = extraCount; break; }
+                    binds[nb++] = { mActRestTouch[h][k == 0 ? 2 : (k <= 2 ? 1 : 0)], pt };
+                }
+            }
         }
         XrInteractionProfileSuggestedBinding sb{};
         sb.type = XR_TYPE_INTERACTION_PROFILE_SUGGESTED_BINDING;
@@ -536,10 +604,21 @@ bool Session::CreateActions() {
         sb.suggestedBindings = binds;
         sb.countSuggestedBindings = nb;
         XrResult fr = pSuggestBindings(mInstance, &sb);
+        if (XR_SUCCEEDED(fr) && frameRestAdded) {
+            mRestBindings |= 1u;
+        } else if (XR_FAILED(fr) && frameRestAdded) {
+            sb.countSuggestedBindings = extraCount;
+            fr = pSuggestBindings(mInstance, &sb);
+        }
         if (XR_SUCCEEDED(fr) && okExtra) mExtraBound = true;
-        Say("  suggest bindings %-46s -> %s (%d)",
+        if (XR_FAILED(fr) && okExtra) {
+            sb.countSuggestedBindings = baseCount;
+            fr = pSuggestBindings(mInstance, &sb);
+        }
+        Say("  suggest bindings %-46s -> %s (%d, extra=%d restTouch=%d)",
             "/interaction_profiles/valve/frame_controller_valve",
-            XR_SUCCEEDED(fr) ? "OK" : "skipped", (int)fr);
+            XR_SUCCEEDED(fr) ? "OK" : "skipped", (int)fr,
+            mExtraBound ? 1 : 0, (mRestBindings & 1u) ? 1 : 0);
     }
 
     // Optional OpenXR eye gaze (XR_EXT_eye_gaze_interaction, matching source/eyes_s.inc)
@@ -781,6 +860,46 @@ void Session::SyncInput() {
         for (int k = 0; k < 8; ++k) mInput.rawBtn[6 + k] = getBool(mActExtra[k]);
     }
 
+    // Per-group capacitive rest-release evaluation (exact port of source/frame_rest_dl.inc + frame_rest_dz.inc)
+    bool handAllReleased[2] = { false, false };
+    if (mRestBindings && pGetActionStateBoolean && pGetActionStateFloat) {
+        const XrAction trigActs[2] = { mActTriggerL, mActTriggerR };
+        const XrAction gripActs[2] = { mActGripL,    mActGripR };
+        for (int h = 0; h < 2; ++h) {
+            const uint32_t profBit = (mProfileIndex[h] == 5) ? 1u : ((mProfileIndex[h] == 1) ? 2u : 0u);
+            if (!(profBit & mRestBindings)) continue;
+            XrActionStateFloat gs{}, ts{};
+            gs.type = XR_TYPE_ACTION_STATE_FLOAT; ts.type = XR_TYPE_ACTION_STATE_FLOAT;
+            XrActionStateGetInfo gi{};
+            gi.type = XR_TYPE_ACTION_STATE_GET_INFO;
+            gi.action = gripActs[h];
+            bool gOk = XR_SUCCEEDED(pGetActionStateFloat(mSession, &gi, &gs)) && gs.isActive;
+            gi.action = trigActs[h];
+            bool tOk = XR_SUCCEEDED(pGetActionStateFloat(mSession, &gi, &ts)) && ts.isActive;
+
+            uint32_t knownMask = 0, touchedMask = 0, releasedMask = 0;
+            for (int group = 0; group < 3; ++group) {
+                XrActionStateBoolean bs{};
+                bs.type = XR_TYPE_ACTION_STATE_BOOLEAN;
+                gi.action = mActRestTouch[h][group];
+                bool known = mActRestTouch[h][group] &&
+                             XR_SUCCEEDED(pGetActionStateBoolean(mSession, &gi, &bs)) && bs.isActive;
+                bool touched = known && (bs.currentState != XR_FALSE);
+                if (profBit == 2u && group == 2) {
+                    known = gOk && gs.currentState >= 0.0f && gs.currentState <= 1.0f;
+                    touched = known && gs.currentState > 0.02f;
+                }
+                const uint32_t mask = (group == 0) ? 1u : ((group == 1) ? 2u : 28u);
+                if (known) knownMask |= mask;
+                if (touched) touchedMask |= mask;
+                const bool ak = (group == 0) ? true : ((group == 1) ? tOk : gOk);
+                const float av = (group == 0) ? 0.0f : ((group == 1) ? ts.currentState : gs.currentState);
+                if (known && !touched && ak && av >= 0.0f && av <= 0.02f) releasedMask |= mask;
+            }
+            handAllReleased[h] = (knownMask == 31u && touchedMask == 0u && releasedMask == 31u);
+        }
+    }
+
     if (pLocateSpace && mFrameState.predictedDisplayTime > 0) {
         const XrSpaceLocationFlags need =
             XR_SPACE_LOCATION_POSITION_VALID_BIT | XR_SPACE_LOCATION_ORIENTATION_VALID_BIT;
@@ -820,12 +939,34 @@ void Session::SyncInput() {
                 if (XR_SUCCEEDED(pLocateHandJoints(mHandTracker[i], &li, &out)) &&
                     out.isActive && out.jointCount == XR_HAND_JOINT_COUNT_EXT) {
                     int okCount = 0;
+                    const int64_t nowT = mFrameState.predictedDisplayTime;
                     for (int f = 0; f < 5; ++f) {
                         float c = 0.0f;
                         if (ComputeFrameCurl(joints, i, f, c)) {
                             mInput.rawFingerCurl[i][f] = c;
+                            const float fMax = (f == 0) ? 0.55f : 1.0f;
+                            const float v = std::max(0.0f, std::min(1.0f, c / fMax));
+                            if (!mFtRestManual[i][f]) {
+                                // Automatic stable released-pose learning (source/frame_rest_dz.inc)
+                                if (!handAllReleased[i] || v > 0.45f) {
+                                    mFtAutoSince[i][f] = 0;
+                                } else {
+                                    const float delta = std::fabs(v - mFtAutoCand[i][f]);
+                                    if (!mFtAutoSince[i][f] || nowT <= mFtAutoLast[i][f] ||
+                                        (nowT - mFtAutoLast[i][f]) > 100000000LL || delta > 0.015f) {
+                                        mFtAutoCand[i][f] = v;
+                                        mFtAutoSince[i][f] = nowT;
+                                    } else if ((nowT - mFtAutoSince[i][f]) >= 400000000LL) {
+                                        if (!mFtRestLearned[i][f] || mFtAutoCand[i][f] < mFtRestRef[i][f]) {
+                                            mFtRestRef[i][f] = mFtAutoCand[i][f];
+                                            mFtRestLearned[i][f] = true;
+                                        }
+                                    }
+                                }
+                                mFtAutoLast[i][f] = nowT;
+                            }
                             if (mFtRestLearned[i][f] && mFtRestRef[i][f] < 0.92f) {
-                                c = std::max(0.0f, std::min(1.0f, (c - mFtRestRef[i][f]) / (1.0f - mFtRestRef[i][f])));
+                                c = fMax * std::max(0.0f, std::min(1.0f, (v - mFtRestRef[i][f]) / (1.0f - mFtRestRef[i][f])));
                             }
                             mInput.fingerCurl[i][f] = c;
                             ++okCount;
@@ -934,8 +1075,10 @@ void Session::SyncInput() {
                         if ((now - mFtStableStart) >= 750000000LL && mFtRestCount >= 8) {
                             for (int h = 0; h < 2; ++h)
                                 for (int f = 0; f < 5; ++f) {
-                                    mFtRestRef[h][f] = mFtRestSum[h][f] / (float)mFtRestCount;
+                                    const float fMax = (f == 0) ? 0.55f : 1.0f;
+                                    mFtRestRef[h][f] = std::max(0.0f, std::min(0.90f, (mFtRestSum[h][f] / (float)mFtRestCount) / fMax));
                                     mFtRestLearned[h][f] = true;
+                                    mFtRestManual[h][f] = true;
                                 }
                             mFtResetState = 3;
                             Say("Finger rest reset complete (%u samples)", mFtRestCount);
