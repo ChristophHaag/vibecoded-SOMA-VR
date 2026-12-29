@@ -50,6 +50,14 @@ bool GetHandGripWorld(int hand,
                       const float xrOrigin[3], float worldScale,
                       float outPos[3], float outRotRM[9]);
 
+// Compute the rendered world-space index fingertip position (from the active skinned HND5 mesh).
+// Returns false if the hand skin is not yet loaded.
+bool GetIndexTipWorld(int hand,
+                      const XrPosef& pose,
+                      const float camBasePos[3], float playerYaw,
+                      const float xrOrigin[3], float worldScale,
+                      float outPos[3]);
+
 // Draw both tracked VR hands (skinned HND5 with DDS texture + finger curl)
 // and optional 3D aim ray/reticle into the currently bound 3D scene FBO.
 void Draw(const float* viewRowMajor, const float* projRowMajor,

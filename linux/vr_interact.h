@@ -22,6 +22,7 @@ struct HostCallbacks {
     bool (*isGameplayVR)() = nullptr;
     bool (*isPaused)() = nullptr;
     bool (*isCutsceneHidden)() = nullptr;
+    bool (*isTerminalLaserEnabled)() = nullptr;
     int  (*getPlayerState)() = nullptr;
     float (*getWorldScale)() = nullptr;
 };
@@ -29,14 +30,17 @@ struct HostCallbacks {
 // Install vtable GetMainBody() capture hooks and cLuxMap::OnEnter/OnLeave hooks.
 bool InstallHooks(const HostCallbacks& cb, LogFn logFn);
 
-// Per-frame physics/interaction tick with world-space hand palm/index poses.
+// Per-frame physics/interaction tick with world-space hand palm/index/aim poses.
 struct HandSample {
     bool  valid = false;
     float palmPos[3] = {};
     float palmFwd[3] = {};
     float palmRotRM[9] = {1,0,0, 0,1,0, 0,0,1};
-    float tipPos[3]  = {}; // index fingertip estimate in world coords
+    float tipPos[3]  = {}; // index fingertip in world coords
     float tipDir[3]  = {};
+    bool  aimValid   = false;
+    float aimPos[3]  = {};
+    float aimDir[3]  = {};
     float trigger    = 0.0f;
     float grip       = 0.0f;
     float indexCurl  = 0.0f;
@@ -68,9 +72,25 @@ void ArmBodyCapture(bool enable);
 // Access registered Aux Area forwarding parent for proximity interaction.
 void* FindAuxParentForBody(void* areaBodyWrapper);
 
-// Terminal direct-touch cursor & click state (driven by VRTERM + terminal_sweep_hr/terminal_touch_hs).
-void OnImGuiSendVirtPos(void* imgui);
+// Terminal direct-touch & laser ImGui injection (driven by VRTERM + VRGUI + cImGui hooks).
+using PFN_ImGuiSendVirtPos = void (*)(void*, const float*, const float*);
+using PFN_ImGuiSendAction  = void (*)(void*, int, bool, bool);
+
+// Returns true if the caller should SWALLOW SendMouseVirtualPosition (VRGUI handshake or owned frame).
+bool HandleImGuiSendVirtPos(void* imgui);
+// Returns true if the caller should SWALLOW SendAction (prevent SDL mouse-left leaking into terminal).
+bool ShouldSwallowImGuiAction(void* imgui, int action, bool down);
+// Called immediately after original cImGui::Begin(dt) to inject queued terminal motion + click/drag.
+void OnImGuiBegin(void* imgui, float dt, PFN_ImGuiSendVirtPos origMotion, PFN_ImGuiSendAction origAction);
+// Called before original cImGui::End() to track widget click consumption for fingertip touch retention.
+void OnImGuiEnd(void* imgui);
+// Called in cImGui::~cImGui() to retire any cached terminal GUI pointer safely.
+void OnImGuiDestroy(void* imgui);
+// Returns true if imgui was registered via VRGUI as a terminal GUI (suppresses 2D auto-cursor).
+bool IsRegisteredTerminalGui(void* imgui);
+
 bool GetTerminalTouchState(float outVirtPos[2], bool* outClickDown);
+bool GetTerminalLaserVisual(int* outHand, float outOrigin[3], float outDir[3], float* outDist);
 bool IsTerminalSurfaceActive();
 bool IsWorldControlsAllowedInTerminal();
 

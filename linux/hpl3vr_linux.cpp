@@ -526,8 +526,11 @@ using PFN_EntInteractDis    = bool (*)(void* ent);
 using PFN_SetGamePaused     = void (*)(bool paused);
 using PFN_PlayerChangeState = void (*)(void* player, int state);
 using PFN_GetLocalGuiPos    = bool (*)(void* self, HplVec3 avStart, HplVec3 avEnd, float* avOut);
+using PFN_ImGuiBegin        = void (*)(void* self, float dt);
 using PFN_ImGuiEnd          = void (*)(void* self);
 using PFN_ImGuiSendVirtPos  = void (*)(void* self, const float* pos, const float* rel);
+using PFN_ImGuiSendAction   = void (*)(void* self, int action, bool down, bool edge);
+using PFN_ImGuiDestroy      = void (*)(void* self);
 using PFN_EntitySetScaleMul = void (*)(void* entity, const float* scale);
 using PFN_EntitySetMatrix   = void (*)(void* entity, const float* mtx);
 using PFN_PlayerGetCharBody = void* (*)(void* player);
@@ -570,8 +573,11 @@ static PFN_EntInteractDis    p_EntInteractDis    = nullptr;
 static PFN_SetGamePaused     o_SetGamePaused     = nullptr;
 static PFN_PlayerChangeState o_PlayerChangeState = nullptr;
 static PFN_GetLocalGuiPos    o_GetLocalGuiPos    = nullptr;
+static PFN_ImGuiBegin        o_ImGuiBegin        = nullptr;
 static PFN_ImGuiEnd          o_ImGuiEnd          = nullptr;
 static PFN_ImGuiSendVirtPos  o_ImGuiSendVirtPos  = nullptr;
+static PFN_ImGuiSendAction   o_ImGuiSendAction   = nullptr;
+static PFN_ImGuiDestroy      o_ImGuiDestroy      = nullptr;
 static PFN_EntitySetScaleMul o_EntitySetScaleMul = nullptr;
 static PFN_EntitySetMatrix   o_EntitySetMatrix   = nullptr;
 static PFN_MapCreateEntity   o_MapCreateEntity   = nullptr;
@@ -886,15 +892,23 @@ static bool d_GetLocalGuiPos(void* self, HplVec3 avStart, HplVec3 avEnd, float* 
     return o_GetLocalGuiPos(self, avStart, avEnd, avOut);
 }
 
+static void d_ImGuiBegin(void* self, float dt) {
+    if (o_ImGuiBegin) o_ImGuiBegin(self, dt);
+    if (g_inputMode.load(std::memory_order_acquire) == 0) {
+        vrinteract::OnImGuiBegin(self, dt, o_ImGuiSendVirtPos, o_ImGuiSendAction);
+    }
+}
+
 static void d_ImGuiEnd(void* self) {
+    vrinteract::OnImGuiEnd(self);
     // Suppress the misplaced 2D screen-space HUD cursor (cGuiSet::mbIs3D == 0)
-    // while focused on a 3D world-space terminal/keypad; the 3D terminal's own
-    // cursor (mbIs3D == 1) remains rendered directly on the screen surface.
+    // on registered terminal GUIs and while focused on a 3D world-space terminal/keypad.
     const int pState = g_playerState.load(std::memory_order_relaxed);
     if (self && g_xrOk && g_xr.Ready() && g_gameplayMode.load() &&
-        (pState == 8 || pState == 9)) {
+        g_inputMode.load(std::memory_order_acquire) == 0 &&
+        (pState == 8 || pState == 9 || vrinteract::IsRegisteredTerminalGui(self))) {
         uint8_t* guiSet = *(uint8_t**)((uint8_t*)self + 0x18);
-        if (guiSet && guiSet[0x111] == 0) {
+        if ((guiSet && guiSet[0x111] == 0) || vrinteract::IsRegisteredTerminalGui(self)) {
             uint8_t* drawMouse = (uint8_t*)self + 0x648;
             uint8_t saved = *drawMouse;
             *drawMouse = 0;
@@ -907,7 +921,10 @@ static void d_ImGuiEnd(void* self) {
 }
 
 static void d_ImGuiSendVirtPos(void* self, const float* pos, const float* rel) {
-    vrinteract::OnImGuiSendVirtPos(self);
+    if (g_inputMode.load(std::memory_order_acquire) == 0 &&
+        vrinteract::HandleImGuiSendVirtPos(self)) {
+        return; // Swallowed VRGUI/C or VRGUI/R (0,0) handshake or owned VR terminal frame.
+    }
     o_ImGuiSendVirtPos(self, pos, rel);
     // When our 3D hand-laser hook (d_GetLocalGuiPos) drives mvMousePos without
     // raw SDL mouse motion, SOMA passes rel=(0,0) into cImGui::mvMouseRel (+0x4084).
@@ -932,6 +949,19 @@ static void d_ImGuiSendVirtPos(void* self, const float* pos, const float* rel) {
             }
         }
     }
+}
+
+static void d_ImGuiSendAction(void* self, int action, bool down, bool edge) {
+    if (g_inputMode.load(std::memory_order_acquire) == 0 &&
+        vrinteract::ShouldSwallowImGuiAction(self, action, down)) {
+        return;
+    }
+    if (o_ImGuiSendAction) o_ImGuiSendAction(self, action, down, edge);
+}
+
+static void d_ImGuiDestroy(void* self) {
+    vrinteract::OnImGuiDestroy(self);
+    if (o_ImGuiDestroy) o_ImGuiDestroy(self);
 }
 
 static void d_EntitySetScaleMul(void* entity, const float* scale) {
@@ -2249,7 +2279,26 @@ static void d_RenderScene(void* self, float frameTime, void* frustum, void* worl
             bool inTerminalState = (pState == 8 || pState == 9);
             bool hideLaser = (pState >= 1 && pState <= 7) || pState == 10 || pState == 13 ||
                              (inTerminalState && !g_terminalLaserEnabled);
-            if (g_handAimEnabled && !vrphys::IsHolding() && !hideLaser) {
+            if (inTerminalState && g_terminalLaserEnabled && vrinteract::IsTerminalSurfaceActive()) {
+                float orig[3], dir[3], dist = 0.0f;
+                if (vrinteract::GetTerminalLaserVisual(nullptr, orig, dir, &dist)) {
+                    ray.active    = true;
+                    ray.hasTarget = true;
+                    ray.length    = dist;
+                    std::memcpy(ray.origin, orig, sizeof(ray.origin));
+                    std::memcpy(ray.dir,    dir,  sizeof(ray.dir));
+                } else if (!vrinteract::GetTerminalTouchState(nullptr, nullptr) && !vrphys::IsHolding()) {
+                    // Show a subtle aiming beam while in terminal mode when not physically touching glass.
+                    std::lock_guard<std::mutex> lk(g_aimMutex);
+                    if (g_handAimValid) {
+                        ray.active    = true;
+                        ray.hasTarget = false;
+                        ray.length    = 2.0f;
+                        std::memcpy(ray.origin, g_handAimOrigin, sizeof(ray.origin));
+                        std::memcpy(ray.dir,    g_handAimDir,    sizeof(ray.dir));
+                    }
+                }
+            } else if (g_handAimEnabled && !vrphys::IsHolding() && !hideLaser) {
                 std::lock_guard<std::mutex> lk(g_aimMutex);
                 if (g_handAimValid && !g_aimDirectTouch) {
                     ray.active    = true;
@@ -2730,11 +2779,20 @@ static void d_RenderViewport(void* scene, void* viewport, float frameTime, uint3
                     hs[h].palmFwd[0] = -gripRot[h][2];
                     hs[h].palmFwd[1] = -gripRot[h][5];
                     hs[h].palmFwd[2] = -gripRot[h][8];
-                    const float tipOff = 0.085f * g_worldScale;
-                    hs[h].tipPos[0] = gripPos[h][0] + hs[h].palmFwd[0] * tipOff;
-                    hs[h].tipPos[1] = gripPos[h][1] + hs[h].palmFwd[1] * tipOff;
-                    hs[h].tipPos[2] = gripPos[h][2] + hs[h].palmFwd[2] * tipOff;
+                    if (!vrhands::GetIndexTipWorld(h, in.handPose[h], viewBasePos, baseYaw,
+                                                   g_xrOrigin, g_worldScale, hs[h].tipPos)) {
+                        const float tipOff = 0.085f * g_worldScale;
+                        hs[h].tipPos[0] = gripPos[h][0] + hs[h].palmFwd[0] * tipOff;
+                        hs[h].tipPos[1] = gripPos[h][1] + hs[h].palmFwd[1] * tipOff;
+                        hs[h].tipPos[2] = gripPos[h][2] + hs[h].palmFwd[2] * tipOff;
+                    }
                     std::memcpy(hs[h].tipDir, hs[h].palmFwd, sizeof(hs[h].tipDir));
+                    if (in.aimValid[h] || in.handValid[h]) {
+                        const XrPosef& ap = in.aimValid[h] ? in.aimPose[h] : in.handPose[h];
+                        vrhands::XrPoseToWorld(ap, viewBasePos, baseYaw, g_xrOrigin, g_worldScale,
+                                               hs[h].aimPos, hs[h].aimDir, nullptr);
+                        hs[h].aimValid = true;
+                    }
                     hs[h].trigger   = (h == 0) ? in.triggerL : in.triggerR;
                     hs[h].grip      = (h == 0) ? in.gripL    : in.gripR;
                     hs[h].indexCurl = in.fingerValid[h] ? in.fingerCurl[h][1] : hs[h].trigger;
@@ -3004,10 +3062,16 @@ static void InstallEngineHooks() {
             (void*)d_PlayerChangeState, (void**)&o_PlayerChangeState);
     install("_ZN3hpl13cGuiSetEntity19GetLocalGuiPositionENS_8cVector3IfEES2_RNS_8cVector2IfEE",
             (void*)d_GetLocalGuiPos, (void**)&o_GetLocalGuiPos);
+    install("_ZN3hpl6cImGui5BeginEf",
+            (void*)d_ImGuiBegin, (void**)&o_ImGuiBegin);
     install("_ZN3hpl6cImGui3EndEv",
             (void*)d_ImGuiEnd, (void**)&o_ImGuiEnd);
     install("_ZN3hpl6cImGui24SendMouseVirtualPositionERKNS_8cVector2IfEES4_",
             (void*)d_ImGuiSendVirtPos, (void**)&o_ImGuiSendVirtPos);
+    install("_ZN3hpl6cImGui10SendActionENS_12eImGuiActionEbb",
+            (void*)d_ImGuiSendAction, (void**)&o_ImGuiSendAction);
+    install("_ZN3hpl6cImGuiD2Ev",
+            (void*)d_ImGuiDestroy, (void**)&o_ImGuiDestroy);
     install("_ZN10iLuxEntity15SetMeshScaleMulERKN3hpl8cVector3IfEE",
             (void*)d_EntitySetScaleMul, (void**)&o_EntitySetScaleMul);
     install("_ZN10iLuxEntity9SetMatrixERKN3hpl7cMatrixIfEE",
@@ -3107,6 +3171,7 @@ static void InstallEngineHooks() {
         cb.isGameplayVR     = []() -> bool { return g_xrOk && g_xr.Ready() && g_gameplayMode.load(); };
         cb.isPaused         = []() -> bool { return g_pausedInGame; };
         cb.isCutsceneHidden = []() -> bool { return g_scriptHideHands.load(std::memory_order_acquire); };
+        cb.isTerminalLaserEnabled = []() -> bool { return g_terminalLaserEnabled; };
         cb.getPlayerState   = []() -> int  { return g_playerState.load(std::memory_order_relaxed); };
         cb.getWorldScale    = []() -> float { return g_worldScale; };
         vrinteract::InstallHooks(cb, Log);
@@ -3848,7 +3913,28 @@ static void UpdateControllerInput() {
         }
         s_prevGripR = gripRDown;
         const bool gripInteract = s_gripInteractLatched;
-        syncBtn(g_ctrlPrev.lmb,   (in.triggerR > 0.50f) || gripInteract || (inTerminal && (jumpBtn || termTouchDown)), SDL_BUTTON_LEFT);
+        // Require a fresh trigger release after entering terminal mode so the entry pull
+        // cannot immediately click a widget on the newly focused screen. When a VRTERM
+        // surface is active, vrinteract injects laser + fingertip clicks directly into
+        // cImGui::Begin/SendAction, so suppress SDL_BUTTON_LEFT completely while inside.
+        static bool s_prevInTerminal = false;
+        static bool s_termEntryWaitRelease = false;
+        if (inTerminal && !s_prevInTerminal) {
+            if (in.triggerR > 0.35f || in.gripR > 0.35f) s_termEntryWaitRelease = true;
+        }
+        if (!inTerminal) {
+            s_termEntryWaitRelease = false;
+        } else if (s_termEntryWaitRelease && in.triggerR < 0.30f && in.gripR < 0.30f) {
+            s_termEntryWaitRelease = false;
+        }
+        s_prevInTerminal = inTerminal;
+        const bool vrTermDirect = inTerminal && vrinteract::IsTerminalSurfaceActive();
+        const bool lmbWanted = vrTermDirect
+            ? false
+            : (((in.triggerR > 0.50f) && !s_termEntryWaitRelease) ||
+               gripInteract ||
+               (inTerminal && (jumpBtn || termTouchDown)));
+        syncBtn(g_ctrlPrev.lmb,   lmbWanted, SDL_BUTTON_LEFT);
         syncBtn(g_ctrlPrev.rmb,   (in.triggerL > 0.50f) || (modalBack && runBack), SDL_BUTTON_RIGHT);
         syncKey(g_ctrlPrev.shift, (in.gripL > 0.50f) || s_dtRun || (!modalBack && runBack), SDL_SCANCODE_LSHIFT, SDLK_LSHIFT);
         syncKey(g_ctrlPrev.keyE,  extraUnmapped(7), SDL_SCANCODE_E, SDLK_e);

@@ -872,6 +872,102 @@ bool GetHandGripWorld(int hand,
     return true;
 }
 
+bool GetIndexTipWorld(int hand,
+                      const XrPosef& pose,
+                      const float camBasePos[3], float playerYaw,
+                      const float xrOrigin[3], float worldScale,
+                      float outPos[3]) {
+    if (hand < 0 || hand > 1 || !outPos || !g_skin[hand].valid) return false;
+    const HandSkin& hs = g_skin[hand];
+    float world[kMaxBones][16];
+
+    static const float kThumbDef[4]  = { 10.0f, 28.0f, 24.0f, 12.0f };
+    static const float kFingerDef[4] = {  4.0f, 50.0f, 72.0f, 46.0f };
+
+    int tipIdx = -1;
+    int maxDepth = -1;
+    for (int i = 0; i < hs.jointCount; ++i) {
+        const HandJoint& j = hs.joints[i];
+        float loc[16];
+        if (j.finger >= 0 && j.finger < 5) {
+            int f = j.finger;
+            int d = std::min(std::max(j.depth, 0), 3);
+            float defDeg = (f == 0) ? kThumbDef[d] : kFingerDef[d];
+            float angDeg = std::max(-150.0f, std::min(150.0f, defDeg + g_cal.bendDeltaDeg[hand][f][d]));
+            float c = std::max(0.0f, std::min(1.0f, g_smoothCurl[hand][f]));
+            float rad = -angDeg * (3.1415926535f / 180.0f) * c;
+            float ax[3] = {
+                j.localAxis[0] + g_cal.axisDelta[hand][f][d][0],
+                j.localAxis[1] + g_cal.axisDelta[hand][f][d][1],
+                j.localAxis[2] + g_cal.axisDelta[hand][f][d][2]
+            };
+            float R[16];
+            AxisAngleCM(ax, rad, R);
+            Mul4x4CM(j.local, R, loc);
+            if (f == 1 && j.depth >= maxDepth) {
+                maxDepth = j.depth;
+                tipIdx = i;
+            }
+        } else {
+            std::memcpy(loc, j.local, sizeof(loc));
+        }
+        if (j.parent < 0) std::memcpy(world[i], loc, sizeof(world[i]));
+        else              Mul4x4CM(world[j.parent], loc, world[i]);
+    }
+    if (tipIdx < 0) return false;
+
+    float sp[3] = { world[tipIdx][12], world[tipIdx][13], world[tipIdx][14] };
+    // If the distal phalanx is the last bone (no explicit tip joint), extrapolate
+    // ~1.8 cm past the joint along the distal phalanx axis to reach the fingertip pad.
+    int par = hs.joints[tipIdx].parent;
+    if (maxDepth <= 2 && par >= 0) {
+        float dir[3] = {
+            sp[0] - world[par][12],
+            sp[1] - world[par][13],
+            sp[2] - world[par][14]
+        };
+        float len = std::sqrt(dir[0]*dir[0] + dir[1]*dir[1] + dir[2]*dir[2]);
+        if (len > 1e-4f) {
+            float ext = 1.8f / len; // mesh space is in cm
+            sp[0] += dir[0] * ext;
+            sp[1] += dir[1] * ext;
+            sp[2] += dir[2] * ext;
+        }
+    }
+
+    float p[3] = {
+        (sp[0] - hs.pivot[0]) * 0.01f,
+        (sp[1] - hs.pivot[1]) * 0.01f,
+        (sp[2] - hs.pivot[2]) * 0.01f
+    };
+
+    const float cy = std::cos(playerYaw), sy = std::sin(playerYaw);
+    float RyPlayer[16] = {
+        cy, 0, -sy, 0,
+         0, 1,   0, 0,
+        sy, 0,  cy, 0,
+         0, 0,   0, 1
+    };
+    float lx = (pose.position.x - xrOrigin[0]) * worldScale;
+    float ly = (pose.position.y - xrOrigin[1]) * worldScale;
+    float lz = (pose.position.z - xrOrigin[2]) * worldScale;
+    float wx = camBasePos[0] + cy * lx + sy * lz;
+    float wy = camBasePos[1] + ly;
+    float wz = camBasePos[2] - sy * lx + cy * lz;
+
+    float Rq[16], Rworld[16], Rmesh[16], M[16];
+    QuatToMat4CM(pose.orientation, Rq);
+    Mul4x4CM(RyPlayer, Rq, Rworld);
+    EulerToMat4CM(g_cal.rotRad[hand][0], g_cal.rotRad[hand][1], g_cal.rotRad[hand][2], Rmesh);
+    Mul4x4CM(Rworld, Rmesh, M);
+    for (int i = 0; i < 12; ++i) M[i] *= worldScale;
+
+    outPos[0] = M[0]*p[0] + M[4]*p[1] + M[8]*p[2]  + wx;
+    outPos[1] = M[1]*p[0] + M[5]*p[1] + M[9]*p[2]  + wy;
+    outPos[2] = M[2]*p[0] + M[6]*p[1] + M[10]*p[2] + wz;
+    return true;
+}
+
 void Draw(const float* viewRowMajor, const float* projRowMajor,
           const float camBasePos[3], float playerYaw,
           const float xrOrigin[3], float worldScale,

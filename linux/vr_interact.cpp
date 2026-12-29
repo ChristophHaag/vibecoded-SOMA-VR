@@ -152,13 +152,93 @@ struct SolidContactEntry {
 };
 static SolidContactEntry g_solidContacts[32]{};
 
-// Milestone 8: 3D terminal surface + fingertip touch, handheld pad (VRPAD), readables (VRREAD)
+// Milestone 8: 3D terminal surface + fingertip touch + laser ImGui injection (matching source/s26n.c)
+struct TermGuiQueue {
+    int   held       = 0;
+    int   inputDown  = 0;
+    int   read       = 0;
+    int   count      = 0;
+    int   heldDirect = 0;
+    float pos[2]     = {0.0f, 0.0f};
+    struct Edge {
+        int   kind   = 0; // 1=DOWN, 2=UP
+        int   direct = 0; // 1=physical fingertip, 0=laser pointer
+        float pos[2] = {0.0f, 0.0f};
+    } edges[8]{};
+};
+
+static bool TermQueueEnqueue(TermGuiQueue& q, bool down, bool direct, float x, float y) {
+    if (down) {
+        if (q.inputDown || q.count >= 7) return false;
+    } else if (!q.inputDown) {
+        return true;
+    }
+    if (q.count >= 8) return false;
+    int at = (q.read + q.count) & 7;
+    q.edges[at].kind   = down ? 1 : 2;
+    q.edges[at].direct = direct ? 1 : 0;
+    q.edges[at].pos[0] = x;
+    q.edges[at].pos[1] = y;
+    ++q.count;
+    q.inputDown = down ? 1 : 0;
+    return true;
+}
+
+static int TermQueueConsume(TermGuiQueue& q, float outPos[2]) {
+    int kind = 0;
+    const float* p = q.pos;
+    if (q.count > 0) {
+        const auto& e = q.edges[q.read];
+        kind         = e.kind;
+        p            = e.pos;
+        q.held       = (kind == 1) ? 1 : 0;
+        q.heldDirect = q.held ? e.direct : 0;
+        q.read       = (q.read + 1) & 7;
+        --q.count;
+    } else if (q.held) {
+        kind = 3;
+    }
+    outPos[0] = p[0];
+    outPos[1] = p[1];
+    return kind;
+}
+
+static void TermQueueCancel(TermGuiQueue& q) {
+    q.read = 0;
+    q.count = 0;
+    q.inputDown = q.held;
+    if (q.held) TermQueueEnqueue(q, false, false, q.pos[0], q.pos[1]);
+}
+
 static std::atomic<bool> g_termSurfaceValid{false};
 static uint32_t g_termGeneration = 0;
 static uint32_t g_termFrame = 0;
-static int      g_guiCaptureMode = 0; // 0=none, 1=terminal, 2=prop
+static int      g_guiCaptureMode = 0; // 0=none, 1=terminal (VRGUI/C), 2=prop (VRGUI/R)
 static void*    g_termImGui = nullptr;
+static bool     g_guiOwnFrame = false;
+static bool     g_guiHavePos  = false;
+static float    g_guiLastPos[2] = {0.0f, 0.0f};
+static TermGuiQueue g_guiQueue{};
+static thread_local bool g_injectingImGui = false;
+static void*    g_regTermGuis[128]{};
+static uint32_t g_regTermGuiCount = 0;
+
 static term_core::S26HRTerminalSample g_termSamples[2]{};
+static bool     g_termPointerDown   = false;
+static int      g_termPointerHand   = -1;
+static float    g_termPointerSide   = 1.0f;
+static bool     g_termHaveLast      = false;
+static bool     g_termHoverValid    = false;
+static int      g_termLaserHand     = -1;
+static bool     g_termLaserTrigPrev[2] = {false, false};
+static bool     g_termEntryWaitRel[2] = {false, false};
+static bool     g_termLaserVisActive  = false;
+static int      g_termLaserVisHand    = -1;
+static float    g_termLaserVisOrig[3] = {};
+static float    g_termLaserVisDir[3]  = {};
+static float    g_termLaserVisDist    = 0.0f;
+static uint32_t g_termTapLogs         = 0;
+
 static bool     g_termTouchActive = false;
 static bool     g_termTouchClick  = false;
 static bool     g_termTouchPrevDown = false;
@@ -302,8 +382,21 @@ void ResetMapState(const char* reason) {
     ++g_termGeneration;
     g_guiCaptureMode = 0;
     g_termImGui = nullptr;
+    g_guiOwnFrame = false;
+    g_guiHavePos = false;
+    g_guiQueue = {};
+    g_regTermGuiCount = 0;
     for (auto& s : g_termSamples) s = {};
     term_core::g_s26hsTouch = {};
+    g_termPointerDown = false;
+    g_termPointerHand = -1;
+    g_termPointerSide = 1.0f;
+    g_termHaveLast    = false;
+    g_termHoverValid  = false;
+    g_termLaserHand   = -1;
+    g_termEntryWaitRel[0] = g_termEntryWaitRel[1] = false;
+    g_termLaserVisActive = false;
+    g_termLaserVisHand   = -1;
     g_termTouchActive = false;
     g_termTouchClick  = false;
     g_termTouchPrevDown = false;
@@ -352,10 +445,220 @@ void* FindAuxParentForBody(void* areaBodyWrapper) {
     return nullptr;
 }
 
-void OnImGuiSendVirtPos(void* imgui) {
-    if (g_guiCaptureMode != 0 && imgui) {
-        g_termImGui = imgui;
+static bool IsTerminalEventGateUnlocked() {
+    if (!g_termSurfaceValid.load(std::memory_order_acquire)) return false;
+    if (g_mapTransitioning.load(std::memory_order_acquire)) return false;
+    if (!g_cb.isGameplayVR || !g_cb.isGameplayVR()) return false;
+    const int pState = g_cb.getPlayerState ? g_cb.getPlayerState() : 0;
+    return (pState == 8 || pState == 9);
+}
+
+static void RegisterTerminalGuiLocked(void* imgui) {
+    if (!imgui) return;
+    for (uint32_t i = 0; i < g_regTermGuiCount; ++i) {
+        if (g_regTermGuis[i] == imgui) return;
     }
+    if (g_regTermGuiCount < 128u) g_regTermGuis[g_regTermGuiCount++] = imgui;
+}
+
+static void ForgetTerminalGuiLocked(void* imgui) {
+    for (uint32_t i = 0; i < g_regTermGuiCount; ) {
+        if (g_regTermGuis[i] != imgui) { ++i; continue; }
+        g_regTermGuis[i] = g_regTermGuis[--g_regTermGuiCount];
+        g_regTermGuis[g_regTermGuiCount] = nullptr;
+    }
+}
+
+static void SurfaceUVToVirt(const term_core::H576BOTerminalSurface& S, float u, float v, float outVirt[2]) {
+    const float cu = std::max(0.0f, std::min(1.0f, u));
+    const float cv = std::max(0.0f, std::min(1.0f, v));
+    const float x  = S.uv0[0] + cu * S.uvU[0] + cv * S.uvV[0];
+    const float y  = S.uv0[1] + cu * S.uvU[1] + cv * S.uvV[1];
+    outVirt[0] = x * S.virtualSize[0] + S.virtualOffset[0];
+    outVirt[1] = y * S.virtualSize[1] + S.virtualOffset[1];
+}
+
+static void ReleaseTerminalPointerLocked(bool keepSurface) {
+    if (!keepSurface) {
+        for (auto& s : g_termSamples) s = {};
+    } else {
+        for (auto& s : g_termSamples) s.valid = 0;
+    }
+    if (g_termPointerDown) {
+        TermQueueEnqueue(g_guiQueue, false, false, g_guiQueue.pos[0], g_guiQueue.pos[1]);
+        g_termPointerDown = false;
+    }
+    g_termPointerHand = -1;
+    g_termPointerSide = 1.0f;
+    g_termHaveLast    = false;
+    if (!keepSurface) {
+        g_termHoverValid = false;
+        g_termLaserHand  = -1;
+        g_termLaserVisActive = false;
+        g_termLaserVisHand   = -1;
+        g_termSurfaceValid.store(false, std::memory_order_release);
+    }
+}
+
+bool HandleImGuiSendVirtPos(void* imgui) {
+    if (g_injectingImGui) return false;
+    std::lock_guard<std::mutex> lk(g_stateMutex);
+    if (g_guiCaptureMode == 2) {
+        RegisterTerminalGuiLocked(imgui);
+        return true; // Swallow VRGUI/R (0,0) registration handshake.
+    }
+    if (g_guiCaptureMode == 1) {
+        RegisterTerminalGuiLocked(imgui);
+        if (imgui && imgui != g_termImGui) {
+            term_core::g_s26hsTouch.remaining = 0.0f;
+            g_guiHavePos = false;
+            g_guiQueue = {};
+            g_termImGui = imgui;
+        }
+        return true; // Swallow VRGUI/C (0,0) capture handshake.
+    }
+    if (imgui && imgui == g_termImGui && g_guiOwnFrame && IsTerminalEventGateUnlocked()) {
+        return true;
+    }
+    return false;
+}
+
+static bool IsRegisteredTerminalGuiLocked(void* imgui) {
+    if (!imgui) return false;
+    for (uint32_t i = 0; i < g_regTermGuiCount; ++i) {
+        if (g_regTermGuis[i] == imgui) return true;
+    }
+    return false;
+}
+
+bool ShouldSwallowImGuiAction(void* imgui, int action, bool down) {
+    if (g_injectingImGui) return false;
+    if (action != 1 /* eImGuiAction_MouseLeft */) return false;
+    if (g_cb.isPaused && g_cb.isPaused()) return false;
+    if (!g_cb.isGameplayVR || !g_cb.isGameplayVR()) return false;
+    std::lock_guard<std::mutex> lk(g_stateMutex);
+    if (!imgui || !g_termSurfaceValid.load(std::memory_order_acquire)) return false;
+    const bool isTarget = (imgui == g_termImGui) || (g_termImGui == nullptr) || IsRegisteredTerminalGuiLocked(imgui);
+    if (!isTarget) return false;
+    // Swallow external MouseLeft presses (including the 1-frame window right after VRTERM/B
+    // before the first VRGUI/C handshake, so the Trigger pull that entered terminal mode
+    // can never leak a click onto the screen), plus any MouseLeft call during an owned frame.
+    if (down) return true;
+    return g_guiOwnFrame && IsTerminalEventGateUnlocked();
+}
+
+void OnImGuiBegin(void* imgui, float dt, PFN_ImGuiSendVirtPos origMotion, PFN_ImGuiSendAction origAction) {
+    if (!imgui || !origMotion || !origAction) return;
+    bool pausedOrBlocked = (g_cb.isPaused && g_cb.isPaused()) ||
+                           (g_cb.isCutsceneHidden && g_cb.isCutsceneHidden()) ||
+                           g_mapTransitioning.load(std::memory_order_acquire);
+
+    bool  needRelease = false;
+    bool  doInject    = false;
+    float pos[2]      = {0.0f, 0.0f};
+    float rel[2]      = {0.0f, 0.0f};
+    bool  injDown     = false;
+    bool  injEdge     = false;
+    int   logKind     = 0;
+
+    {
+        std::lock_guard<std::mutex> lk(g_stateMutex);
+        if (pausedOrBlocked) {
+            TermQueueCancel(g_guiQueue);
+            term_core::g_s26hsTouch.remaining = 0.0f;
+        }
+        if (imgui != g_termImGui) return;
+        g_guiOwnFrame = false;
+        if (!IsTerminalEventGateUnlocked() || pausedOrBlocked) {
+            if (g_guiQueue.held) needRelease = true;
+            term_core::g_s26hsTouch.remaining = 0.0f;
+            g_guiQueue = {};
+        } else {
+            int kind = TermQueueConsume(g_guiQueue, pos);
+            if (!kind && g_termPointerDown && g_termHaveLast) kind = 4;
+            if (!kind && g_termHoverValid)                    kind = 5;
+            if (!kind) {
+                term_core::g_s26hsTouch.remaining = 0.0f;
+            } else {
+                g_guiOwnFrame = true;
+                // Linux cImGui::mvMousePos verified at +0x4074 (cImGui::SendMouseVirtualPosition).
+                const float* prev = g_guiHavePos ? g_guiLastPos
+                                                 : (const float*)((const uint8_t*)imgui + 0x4074);
+                rel[0] = pos[0] - prev[0];
+                rel[1] = pos[1] - prev[1];
+                g_guiLastPos[0] = pos[0];
+                g_guiLastPos[1] = pos[1];
+                g_guiHavePos = true;
+                doInject = true;
+                if (kind == 5) {
+                    // Hover-only cursor update (no click) so widgets highlight under laser/finger.
+                    term_core::g_s26hsTouch.remaining = 0.0f;
+                    injDown = false;
+                    injEdge = false;
+                } else {
+                    int edge = term_core::s26hs_touch_edge(&term_core::g_s26hsTouch, kind,
+                                                           g_guiQueue.heldDirect, dt);
+                    injDown = (kind == 1 || kind == 3);
+                    injEdge = (edge != 0);
+                    if ((kind == 1 || kind == 2) && g_termTapLogs < 24u) {
+                        ++g_termTapLogs;
+                        logKind = kind;
+                    }
+                }
+            }
+        }
+    }
+
+    if (needRelease) {
+        g_injectingImGui = true;
+        origAction(imgui, 1, false, false);
+        g_injectingImGui = false;
+        return;
+    }
+    if (doInject) {
+        g_injectingImGui = true;
+        // Prime both mvPrevMousePos (+0x407c) and mvMousePos (+0x4074) while preserving mvMouseRel.
+        origMotion(imgui, pos, rel);
+        origMotion(imgui, pos, rel);
+        origAction(imgui, 1 /* eImGuiAction_MouseLeft */, injDown, injEdge);
+        g_injectingImGui = false;
+        if (logKind && g_log) {
+            g_log("VR terminal ImGui %s at virtual (%.1f, %.1f)",
+                  logKind == 1 ? "DOWN" : "UP", pos[0], pos[1]);
+        }
+    }
+}
+
+void OnImGuiEnd(void* imgui) {
+    if (!imgui) return;
+    std::lock_guard<std::mutex> lk(g_stateMutex);
+    if (imgui == g_termImGui && g_guiOwnFrame && term_core::g_s26hsTouch.remaining > 0.0f) {
+        // Linux cImGui::CheckBecamePressedAction marks +0x40a1 when a widget consumes MouseLeft.
+        bool used = (*((const uint8_t*)imgui + 0x40a1) != 0);
+        term_core::s26hs_touch_consumed(&term_core::g_s26hsTouch, used ? 1 : 0);
+    }
+}
+
+void OnImGuiDestroy(void* imgui) {
+    if (!imgui) return;
+    std::lock_guard<std::mutex> lk(g_stateMutex);
+    ForgetTerminalGuiLocked(imgui);
+    if (imgui == g_termImGui) {
+        g_termImGui = nullptr;
+        g_guiOwnFrame = false;
+        g_guiHavePos = false;
+        g_guiQueue = {};
+        term_core::g_s26hsTouch.remaining = 0.0f;
+    }
+}
+
+bool IsRegisteredTerminalGui(void* imgui) {
+    if (!imgui) return false;
+    std::lock_guard<std::mutex> lk(g_stateMutex);
+    for (uint32_t i = 0; i < g_regTermGuiCount; ++i) {
+        if (g_regTermGuis[i] == imgui) return true;
+    }
+    return false;
 }
 
 bool GetTerminalTouchState(float outVirtPos[2], bool* outClickDown) {
@@ -369,6 +672,16 @@ bool GetTerminalTouchState(float outVirtPos[2], bool* outClickDown) {
         outVirtPos[1] = g_termTouchVirt[1];
     }
     if (outClickDown) *outClickDown = g_termTouchClick;
+    return true;
+}
+
+bool GetTerminalLaserVisual(int* outHand, float outOrigin[3], float outDir[3], float* outDist) {
+    std::lock_guard<std::mutex> lk(g_stateMutex);
+    if (!g_termLaserVisActive) return false;
+    if (outHand) *outHand = g_termLaserVisHand;
+    if (outOrigin) std::memcpy(outOrigin, g_termLaserVisOrig, 3 * sizeof(float));
+    if (outDir)    std::memcpy(outDir,    g_termLaserVisDir,  3 * sizeof(float));
+    if (outDist)   *outDist = g_termLaserVisDist;
     return true;
 }
 
@@ -394,8 +707,11 @@ static bool ParseTerminalSurfaceCSV(const char* csv, term_core::H576BOTerminalSu
         if (*p == ',') ++p;
         else if (*p != '\0') return false;
     }
-    if (n < 16) return false;
+    if (n != 16 && n != 22) return false;
     *out = {};
+    out->uv0[0] = 0.0f; out->uv0[1] = 0.0f;
+    out->uvU[0] = 1.0f; out->uvU[1] = 0.0f;
+    out->uvV[0] = 0.0f; out->uvV[1] = 1.0f;
     for (int i = 0; i < 3; ++i) {
         out->p0[i]     = v[i];
         out->uSpan[i]  = v[3 + i];
@@ -406,11 +722,13 @@ static bool ParseTerminalSurfaceCSV(const char* csv, term_core::H576BOTerminalSu
     out->virtualSize[1]   = v[13];
     out->virtualOffset[0] = v[14];
     out->virtualOffset[1] = v[15];
-    if (n >= 22) {
+    if (n == 22) {
         out->hasMeshUV = true;
         out->uv0[0] = v[16]; out->uv0[1] = v[17];
         out->uvU[0] = v[18]; out->uvU[1] = v[19];
         out->uvV[0] = v[20]; out->uvV[1] = v[21];
+        float uvDet = out->uvU[0] * out->uvV[1] - out->uvU[1] * out->uvV[0];
+        if (std::fabs(uvDet) <= 1e-6f) return false;
     }
     float uu = term_core::h10_dot(out->uSpan, out->uSpan);
     float vv = term_core::h10_dot(out->vSpan, out->vSpan);
@@ -530,78 +848,243 @@ void Tick(const HandSample hands[2], const float headWorldPos[3], float dt) {
         }
     }
 
-    // 0) Direct fingertip touch on 3D terminal / handheld tablet screens (sharing terminal_sweep_hr & terminal_touch_hs)
+    // 0) Direct fingertip touch + 3D laser pointer on VRTERM screens (sharing terminal_sweep_hr & terminal_touch_hs)
     if (g_termSurfaceValid.load(std::memory_order_acquire) && (pState == 8 || pState == 9)) {
-        std::lock_guard<std::mutex> lk(g_stateMutex);
-        ++g_termFrame;
-        const auto& S = term_core::g_h576boTerminalSurface;
-        const float uu = term_core::h10_dot(S.uSpan, S.uSpan);
-        const float vv = term_core::h10_dot(S.vSpan, S.vSpan);
-        const float nLen = std::sqrt(term_core::h10_dot(S.normal, S.normal));
-        const void* guiTag = g_termImGui ? g_termImGui : (const void*)&g_termGeneration;
+        int hapticHand = -1;
+        {
+            std::lock_guard<std::mutex> lk(g_stateMutex);
+            ++g_termFrame;
+            const auto& S = term_core::g_h576boTerminalSurface;
+            const float uu  = term_core::h10_dot(S.uSpan, S.uSpan);
+            const float vv  = term_core::h10_dot(S.vSpan, S.vSpan);
+            const float uv  = term_core::h10_dot(S.uSpan, S.vSpan);
+            const float det = uu * vv - uv * uv;
+            const float nLen = std::sqrt(term_core::h10_dot(S.normal, S.normal));
+            const void* guiTag = g_termImGui ? g_termImGui : (const void*)&g_termGeneration;
 
-        bool anyHover = false;
-        bool anyPress = false;
-        int  pressHand = -1;
-        float bestVirt[2] = { g_termTouchVirt[0], g_termTouchVirt[1] };
+            // Require each hand's trigger to release below 0.30 at least once after VRTERM/B
+            // before its laser trigger can click, preventing the entry trigger pull from
+            // double-firing on the newly focused screen.
+            for (int h = 0; h < 2; ++h) {
+                if (g_termEntryWaitRel[h] && hands[h].trigger < 0.30f) {
+                    g_termEntryWaitRel[h] = false;
+                }
+            }
 
-        if (uu > 1e-6f && vv > 1e-6f && nLen > 1e-4f) {
-            const float invN = 1.0f / nLen;
-            const float skinR = 0.012f * scale;
-            // Check right hand first, then left hand.
-            for (int idx = 0; idx < 2; ++idx) {
-                const int h = (idx == 0) ? 1 : 0;
-                if (!hands[h].valid) { g_termSamples[h].valid = 0; continue; }
-                float rel[3] = {
-                    hands[h].tipPos[0] - S.p0[0],
-                    hands[h].tipPos[1] - S.p0[1],
-                    hands[h].tipPos[2] - S.p0[2]
+            g_termHoverValid     = false;
+            g_termLaserVisActive = false;
+            g_termLaserVisHand   = -1;
+
+            if (det > 1e-10f && nLen > 1e-4f) {
+                const float invN  = 1.0f / nLen;
+                const float nUnit[3] = { S.normal[0] * invN, S.normal[1] * invN, S.normal[2] * invN };
+                const float skinR = 0.012f * scale;
+
+                // Helper: project hand fingertip onto affine terminal plane (matching h576bo_terminal_tip).
+                auto projectTip = [&](int h, float* outU, float* outV, float* outP) -> bool {
+                    if (!hands[h].valid) return false;
+                    float rel[3] = {
+                        hands[h].tipPos[0] - S.p0[0],
+                        hands[h].tipPos[1] - S.p0[1],
+                        hands[h].tipPos[2] - S.p0[2]
+                    };
+                    float du = term_core::h10_dot(rel, S.uSpan);
+                    float dv = term_core::h10_dot(rel, S.vSpan);
+                    *outU = (du * vv - dv * uv) / det;
+                    *outV = (dv * uu - du * uv) / det;
+                    *outP = term_core::h10_dot(rel, nUnit);
+                    return true;
                 };
-                float u = term_core::h10_dot(rel, S.uSpan) / uu;
-                float v = term_core::h10_dot(rel, S.vSpan) / vv;
-                float p = term_core::h10_dot(rel, S.normal) * invN;
 
-                int hit = term_core::s26hr_terminal_sample(&g_termSamples[h], &u, &v, &p, skinR,
-                                                           g_termFrame, g_termGeneration, guiTag, scale);
-                if (u >= -0.05f && u <= 1.05f && v >= -0.05f && v <= 1.05f && std::fabs(p) <= 0.14f * scale) {
-                    float cu = std::max(0.0f, std::min(1.0f, u));
-                    float cv = std::max(0.0f, std::min(1.0f, v));
-                    if (S.hasMeshUV) {
-                        float mu = S.uv0[0] + S.uvU[0] * cu + S.uvV[0] * cv;
-                        float mv = S.uv0[1] + S.uvU[1] * cu + S.uvV[1] * cv;
-                        cu = std::max(0.0f, std::min(1.0f, mu));
-                        cv = std::max(0.0f, std::min(1.0f, mv));
+                // Helper: intersect controller aim ray with terminal plane (matching s26hd_screen_ray).
+                auto rayScreen = [&](int h, float maxDist, float* outU, float* outV, float* outT) -> bool {
+                    if (!hands[h].valid || !hands[h].aimValid || hands[h].holding) return false;
+                    float denom = term_core::h10_dot(nUnit, hands[h].aimDir);
+                    if (std::fabs(denom) < 1e-4f) return false;
+                    float q[3] = {
+                        S.p0[0] - hands[h].aimPos[0],
+                        S.p0[1] - hands[h].aimPos[1],
+                        S.p0[2] - hands[h].aimPos[2]
+                    };
+                    float t = term_core::h10_dot(q, nUnit) / denom;
+                    if (!(t > 0.0f && t <= maxDist)) return false;
+                    float hitRel[3] = {
+                        hands[h].aimPos[0] + hands[h].aimDir[0] * t - S.p0[0],
+                        hands[h].aimPos[1] + hands[h].aimDir[1] * t - S.p0[1],
+                        hands[h].aimPos[2] + hands[h].aimDir[2] * t - S.p0[2]
+                    };
+                    float du = term_core::h10_dot(hitRel, S.uSpan);
+                    float dv = term_core::h10_dot(hitRel, S.vSpan);
+                    float u = (du * vv - dv * uv) / det;
+                    float v = (dv * uu - du * uv) / det;
+                    if (u < 0.0f || u > 1.0f || v < 0.0f || v > 1.0f) return false;
+                    *outU = u; *outV = v; *outT = t;
+                    return true;
+                };
+
+                bool physHandled = false;
+
+                // 0a) Active physical fingertip drag/hold continuation (priority over laser)
+                if (g_termPointerDown && g_termLaserHand < 0) {
+                    const int h = g_termPointerHand;
+                    float u = 0.0f, v = 0.0f, p = 0.0f;
+                    const bool curled = (h >= 0 && h < 2 && hands[h].indexCurl > 0.78f);
+                    if (h < 0 || h > 1 || curled || !projectTip(h, &u, &v, &p)) {
+                        ReleaseTerminalPointerLocked(true);
+                    } else {
+                        const float signedFront = p * g_termPointerSide;
+                        if (signedFront > skinR + 0.018f * scale ||
+                            signedFront < -0.10f * scale ||
+                            u < -0.06f || u > 1.06f || v < -0.06f || v > 1.06f) {
+                            ReleaseTerminalPointerLocked(true);
+                        } else {
+                            float virt[2];
+                            SurfaceUVToVirt(S, u, v, virt);
+                            g_guiQueue.pos[0] = virt[0];
+                            g_guiQueue.pos[1] = virt[1];
+                            g_termHaveLast    = true;
+                            g_termHoverValid  = true;
+                            g_termTouchActive = true;
+                            g_termTouchClick  = true;
+                            g_termTouchVirt[0] = virt[0];
+                            g_termTouchVirt[1] = virt[1];
+                            physHandled = true;
+                        }
                     }
-                    bestVirt[0] = S.virtualOffset[0] + cu * S.virtualSize[0];
-                    bestVirt[1] = S.virtualOffset[1] + cv * S.virtualSize[1];
-                    anyHover = true;
-                    if (hit > 0) {
-                        anyPress = true;
-                        pressHand = h;
+                }
+
+                // 0b) Check for fresh physical fingertip contact (takes priority over laser)
+                bool physHoverFound = false;
+                float physHoverVirt[2] = {0.0f, 0.0f};
+                if (!physHandled) {
+                    for (int idx = 0; idx < 2; ++idx) {
+                        const int h = (idx == 0) ? 1 : 0;
+                        float u = 0.0f, v = 0.0f, p = 0.0f;
+                        if (!projectTip(h, &u, &v, &p) || hands[h].indexCurl > 0.78f) {
+                            g_termSamples[h].valid = 0;
+                            continue;
+                        }
+                        int hit = term_core::s26hr_terminal_sample(&g_termSamples[h], &u, &v, &p, skinR,
+                                                                   g_termFrame, g_termGeneration, guiTag, scale);
+                        if (hit < 0) continue;
+                        const float gap = std::max(0.0f, std::fabs(p) - skinR);
+                        if (u >= 0.0f && u <= 1.0f && v >= 0.0f && v <= 1.0f &&
+                            (hit > 0 || gap <= term_core::H576BP_SURFACE_CAPTURE_M * scale)) {
+                            // Physical fingertip contact takes priority over active laser.
+                            if (g_termLaserHand >= 0) {
+                                ReleaseTerminalPointerLocked(true);
+                                g_termLaserHand = -1;
+                            }
+                            float virt[2];
+                            SurfaceUVToVirt(S, u, v, virt);
+                            g_guiQueue.pos[0] = virt[0];
+                            g_guiQueue.pos[1] = virt[1];
+                            g_termPointerHand = h;
+                            g_termPointerSide = (p >= 0.0f) ? 1.0f : -1.0f;
+                            g_termHaveLast    = true;
+                            g_termHoverValid  = true;
+                            g_termPointerDown = true;
+                            if (!TermQueueEnqueue(g_guiQueue, true, true /*direct*/, virt[0], virt[1])) {
+                                g_termPointerDown = false;
+                                g_termPointerHand = -1;
+                            } else {
+                                hapticHand = h;
+                            }
+                            g_termTouchActive  = true;
+                            g_termTouchClick   = g_termPointerDown;
+                            g_termTouchVirt[0] = virt[0];
+                            g_termTouchVirt[1] = virt[1];
+                            physHandled = true;
+                            break;
+                        }
+                        if (!physHoverFound && u >= -0.05f && u <= 1.05f && v >= -0.05f && v <= 1.05f &&
+                            std::fabs(p) <= 0.12f * scale) {
+                            SurfaceUVToVirt(S, u, v, physHoverVirt);
+                            physHoverFound = true;
+                        }
                     }
-                    break;
+                }
+
+                // 0c) 3D Laser pointer + Trigger on VRTERM surface (when physical touch isn't active)
+                if (!physHandled) {
+                    g_termTouchActive = false;
+                    g_termTouchClick  = false;
+                    const bool laserEnabled = !g_cb.isTerminalLaserEnabled || g_cb.isTerminalLaserEnabled();
+                    const int oldLaser = g_termLaserHand;
+                    bool laserHit = false;
+                    if (laserEnabled) {
+                        const int first = (oldLaser >= 0 && oldLaser < 2) ? oldLaser : 1;
+                        for (int j = 0; j < 2; ++j) {
+                            const int h = (j == 0) ? first : (1 - first);
+                            if (oldLaser >= 0 && g_termPointerDown && h != oldLaser) continue;
+                            float u = 0.0f, v = 0.0f, t = 0.0f;
+                            if (!rayScreen(h, 3.0f * scale, &u, &v, &t)) continue;
+
+                            float virt[2];
+                            SurfaceUVToVirt(S, u, v, virt);
+                            g_termLaserHand   = h;
+                            g_termPointerHand = h;
+                            g_guiQueue.pos[0] = virt[0];
+                            g_guiQueue.pos[1] = virt[1];
+                            g_termHaveLast    = true;
+                            g_termHoverValid  = true;
+
+                            g_termLaserVisActive = true;
+                            g_termLaserVisHand   = h;
+                            std::memcpy(g_termLaserVisOrig, hands[h].aimPos, 3 * sizeof(float));
+                            std::memcpy(g_termLaserVisDir,  hands[h].aimDir, 3 * sizeof(float));
+                            g_termLaserVisDist   = t;
+
+                            const bool trigDown = (hands[h].trigger > 0.55f);
+                            const bool trigHeld = (hands[h].trigger > 0.45f);
+                            const bool trigEdge = trigDown && !g_termLaserTrigPrev[h];
+                            if (g_termPointerDown && !trigHeld) {
+                                ReleaseTerminalPointerLocked(true);
+                            } else if (!g_termPointerDown && trigEdge && !g_termEntryWaitRel[h]) {
+                                g_termPointerDown = true;
+                                if (!TermQueueEnqueue(g_guiQueue, true, false /*laser*/, virt[0], virt[1])) {
+                                    g_termPointerDown = false;
+                                } else {
+                                    hapticHand = h;
+                                }
+                            }
+                            laserHit = true;
+                            break;
+                        }
+                    }
+                    for (int h = 0; h < 2; ++h) {
+                        g_termLaserTrigPrev[h] = (hands[h].trigger > 0.55f);
+                    }
+                    if (!laserHit) {
+                        if (oldLaser >= 0) {
+                            ReleaseTerminalPointerLocked(true);
+                            g_termLaserHand = -1;
+                        }
+                        if (physHoverFound) {
+                            g_guiQueue.pos[0]  = physHoverVirt[0];
+                            g_guiQueue.pos[1]  = physHoverVirt[1];
+                            g_termHoverValid   = true;
+                            g_termTouchActive  = true;
+                            g_termTouchVirt[0] = physHoverVirt[0];
+                            g_termTouchVirt[1] = physHoverVirt[1];
+                        }
+                    }
                 }
             }
         }
-        int kind = 0;
-        if (anyPress && !g_termTouchPrevDown)      kind = 1; // rising edge
-        else if (anyPress && g_termTouchPrevDown)  kind = 3; // held
-        else if (!anyPress && g_termTouchPrevDown) kind = 2; // release
-        bool click = (term_core::s26hs_touch_edge(&term_core::g_s26hsTouch, kind, 1, dt) != 0);
-        if (kind == 1 && pressHand >= 0 && g_cb.pulseHaptic) {
-            g_cb.pulseHaptic(pressHand, 0.28f, 0.022f);
+        if (hapticHand >= 0 && g_cb.pulseHaptic) {
+            g_cb.pulseHaptic(hapticHand, 0.28f, 0.022f);
         }
-        g_termTouchPrevDown = anyPress;
-        g_termTouchActive   = anyHover;
-        g_termTouchClick    = click;
-        g_termTouchVirt[0]  = bestVirt[0];
-        g_termTouchVirt[1]  = bestVirt[1];
-        (void)&term_core::s26hs_touch_consumed;
-    } else if (g_termTouchActive || g_termTouchPrevDown) {
+    } else if (g_termTouchActive || g_termTouchPrevDown || g_termPointerDown || g_termLaserVisActive || g_termHoverValid) {
         std::lock_guard<std::mutex> lk(g_stateMutex);
-        g_termTouchActive = false;
-        g_termTouchClick  = false;
-        g_termTouchPrevDown = false;
+        ReleaseTerminalPointerLocked(true);
+        g_termLaserHand      = -1;
+        g_termHoverValid     = false;
+        g_termLaserVisActive = false;
+        g_termLaserVisHand   = -1;
+        g_termTouchActive    = false;
+        g_termTouchClick     = false;
+        g_termTouchPrevDown  = false;
         term_core::g_s26hsTouch = {};
     }
 
@@ -825,29 +1308,49 @@ bool HandleToken(void* script, const char* obj, const char* cls, const char* fn,
         std::lock_guard<std::mutex> lk(g_stateMutex);
         if (!fn || !fn[0]) { *outResult = false; return true; }
         if (fn[0] == 'L' || fn[0] == 'X') {
-            g_termSurfaceValid.store(false, std::memory_order_release);
+            ReleaseTerminalPointerLocked(false);
             ++g_termGeneration;
             g_termImGui = nullptr;
+            g_guiOwnFrame = false;
+            g_guiHavePos = false;
+            g_guiQueue = {};
+            term_core::g_s26hsTouch = {};
             g_termTouchActive = false;
             g_termTouchClick  = false;
             g_termTouchPrevDown = false;
-            for (auto& s : g_termSamples) s = {};
+            g_termEntryWaitRel[0] = g_termEntryWaitRel[1] = false;
             *outResult = true;
             return true;
         }
         if (fn[0] == 'B' || fn[0] == 'U') {
             term_core::H576BOTerminalSurface tmp{};
             if (!ParseTerminalSurfaceCSV(cls, &tmp)) {
-                g_termSurfaceValid.store(false, std::memory_order_release);
+                ReleaseTerminalPointerLocked(false);
                 *outResult = false;
                 return true;
             }
-            term_core::g_h576boTerminalSurface = tmp;
-            if (fn[0] == 'B') {
-                ++g_termGeneration;
-                for (auto& s : g_termSamples) s = {};
-                g_termTouchPrevDown = false;
+            if (fn[0] == 'U') {
+                if (!g_termSurfaceValid.load(std::memory_order_acquire)) {
+                    *outResult = true;
+                    return true;
+                }
+                term_core::g_h576boTerminalSurface = tmp;
+                *outResult = true;
+                return true;
             }
+            // 'B': bind new terminal screen; release any prior held pointer and require
+            // a trigger release before the laser can fire its first click on this screen.
+            if (g_termPointerDown) ReleaseTerminalPointerLocked(false);
+            term_core::g_h576boTerminalSurface = tmp;
+            ++g_termGeneration;
+            for (auto& s : g_termSamples) s = {};
+            g_termHaveLast        = false;
+            g_termPointerHand     = -1;
+            g_termPointerDown     = false;
+            g_termLaserHand       = -1;
+            g_termTouchPrevDown   = false;
+            g_termEntryWaitRel[0] = true;
+            g_termEntryWaitRel[1] = true;
             g_termSurfaceValid.store(true, std::memory_order_release);
             *outResult = true;
             return true;
