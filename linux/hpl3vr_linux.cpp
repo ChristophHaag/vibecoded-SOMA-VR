@@ -638,6 +638,19 @@ static int                 g_handAimLogs      = 0;
 static int g_termRayLogs = 0;
 
 static bool d_GetLocalGuiPos(void* self, HplVec3 avStart, HplVec3 avEnd, float* avOut) {
+    if (g_xrOk && g_xr.Ready() && g_gameplayMode.load()) {
+        // 0) Direct swept fingertip touch on published VRTERM surface (shared terminal_sweep_hr.inc)
+        float touchVirt[2] = {};
+        if (avOut && vrinteract::GetTerminalTouchState(touchVirt, nullptr)) {
+            avOut[0] = touchVirt[0];
+            avOut[1] = touchVirt[1];
+            std::lock_guard<std::mutex> lk(g_aimMutex);
+            g_aimHasTarget   = true;
+            g_aimDirectTouch = true;
+            g_aimHitDist     = 0.15f;
+            return true;
+        }
+    }
     if (g_handAimEnabled && g_xrOk && g_xr.Ready() && g_gameplayMode.load()) {
         bool valid = false, palmValid = false;
         float origin[3], dir[3], palm[3];
@@ -709,6 +722,7 @@ static void d_ImGuiEnd(void* self) {
 }
 
 static void d_ImGuiSendVirtPos(void* self, const float* pos, const float* rel) {
+    vrinteract::OnImGuiSendVirtPos(self);
     o_ImGuiSendVirtPos(self, pos, rel);
     // When our 3D hand-laser hook (d_GetLocalGuiPos) drives mvMousePos without
     // raw SDL mouse motion, SOMA passes rel=(0,0) into cImGui::mvMouseRel (+0x4084).
@@ -895,16 +909,29 @@ static void d_LoadResDirs(void* resources, const void* fileStr, bool addMain, bo
         "script/player/PlayerState_Conversation.hps",
         "script/player/PlayerState_CustomControls.hps",
         "script/player/PlayerState_Interact.hps",
+        "script/player/PlayerState_Interact_Grab.hps",
+        "script/player/PlayerState_Interact_HandheldTerminal.hps",
         "script/player/PlayerState_Interact_Push.hps",
+        "script/player/PlayerState_Interact_Terminal.hps",
         "script/player/PlayerState_InteractiveCameraAnimation.hps",
         "script/props/Prop_Button.hps",
+        "script/props/Prop_HandheldTerminal.hps",
         "script/props/Prop_LevelDoor.hps",
         "script/props/Prop_Lever.hps",
         "script/props/Prop_MovingButton.hps",
         "script/props/Prop_PhysicsSlideDoor.hps",
+        "script/props/Prop_Readable.hps",
         "script/props/Prop_SwingDoor.hps",
         "script/props/Prop_Tear.hps",
+        "script/props/Prop_Terminal.hps",
         "script/props/Prop_Wheel.hps",
+        "entities/oceanbottom/tech/02_04_computer_relaystation/02_04_computer_relaystation_screen.ent",
+        "entities/oceanbottom/tech/computer_panels_overgrown/computer_panel_medium_overgrown_GUI.ent",
+        "entities/oceanbottom/tech/computer_panels_rusty/computer_panels_rusty_med_GUI.ent",
+        "entities/oceanbottom/tech/computer_panels_rusty/computer_panels_rusty_small_GUI.ent",
+        "entities/oceanbottom/tech/computer_parts_station/computer_parts_station_screen_terminal.ent",
+        "entities/oceanbottom/terminals/high_pressure_terminal/high_pressure_terminal.ent",
+        "entities/shipwreck/tech/computer_cargo_terminal/computer_cargo_terminal.ent",
         "entities/soma_vr/guidance/guide.dds",
         "entities/soma_vr/guidance/guide.mat",
         "entities/station/gameplay/omnitool/brainchip.ent",
@@ -913,7 +940,33 @@ static void d_LoadResDirs(void* resources, const void* fileStr, bool addMain, bo
         "entities/station/lab/flask/lab_env.dds",
         "entities/station/lab/testtube_rack/lab_env.dds",
         "entities/station/ornaments/water_bottle/lab_env.dds",
+        "entities/station/special/01_05_transporter_passenger/01_05_transporter_passenger_destinationpicker.ent",
         "entities/station/special/02_07_power_pump/02_07_power_pump_button.ent",
+        "entities/station/special/04_02_lindwall_heartmonitor/04_02_lindwall_heartmonitor.ent",
+        "entities/station/special/05_01_info_terminal/05_01_info_terminal_GUI.ent",
+        "entities/station/tech/computer_dive_preperation/computer_dive_preparation_terminal.ent",
+        "entities/station/tech/computer_laptop_modded/computer_laptop_modded_GUI.ent",
+        "entities/station/tech/computer_parts_xx/computer_parts_monitor_swivvel_GUI.ent",
+        "entities/station/tech/monitor_theta/monitor_theta_GUI.ent",
+        "entities/station/terminals/ark_testing_terminal/ark_testing_terminal.ent",
+        "entities/station/terminals/computer_ceiling_terminal/computer_ceiling_terminal.ent",
+        "entities/station/terminals/computer_ceiling_terminal/computer_ceiling_terminal_centered.ent",
+        "entities/station/terminals/computer_panel_terminal/computer_panel_large_GUI.ent",
+        "entities/station/terminals/computer_panel_terminal/computer_panel_medium_GUI.ent",
+        "entities/station/terminals/computer_panel_terminal/computer_panel_medium_white_GUI.ent",
+        "entities/station/terminals/computer_systemcontrol/computer_systemcontrol.ent",
+        "entities/station/terminals/monitor_theta_terminal/monitor_theta_terminal.ent",
+        "entities/station/terminals/terminal_freestanding/05_02_terminal_freestaning.ent",
+        "entities/station/terminals/terminal_freestanding/terminal_freestaning.ent",
+        "entities/station/terminals/theta_panel_terminal/theta_panel_nobase_terminaln.ent",
+        "entities/station/terminals/theta_panel_terminal/theta_panel_nobase_terminaln_elevator.ent",
+        "entities/urban/tech/computer_laptop/computer_laptop.ent",
+        "entities/vr/s26az/02_03_delta_02_04_computer_relaystation_broken.ent",
+        "entities/vr/s26az/03_01_omicron_outside_computer_table_small.ent",
+        "entities/vr/s26az/03_02_omicron_inside_computer_dive_preparation_screen.ent",
+        "entities/vr/s26az/03_02_omicron_inside_computer_table_flesher.ent",
+        "entities/vr/s26az/04_02_tau_inside_terminal_airlock_tau_large.ent",
+        "entities/vr/s26az/04_03_tau_escape_terminal_airlock_tau_large.ent",
         "graphics/soma_vr/welcome_body.png",
     };
     int added = 0;
@@ -3286,7 +3339,9 @@ static void UpdateControllerInput() {
         const bool runBack   = roleDown(1);
         const bool pauseBtn  = in.menu || (g_bindMap[2] != 2 && roleDown(2));
         const bool crouchBtn = (g_bindMap[4] != 4) ? roleDown(4) : crouchStick;
-        syncBtn(g_ctrlPrev.lmb, (in.triggerR > 0.50f) || (inTerminal && jumpBtn), SDL_BUTTON_LEFT);
+        bool termTouchDown = false;
+        if (inTerminal) vrinteract::GetTerminalTouchState(nullptr, &termTouchDown);
+        syncBtn(g_ctrlPrev.lmb, (in.triggerR > 0.50f) || (inTerminal && (jumpBtn || termTouchDown)), SDL_BUTTON_LEFT);
         syncBtn(g_ctrlPrev.rmb, (in.triggerL > 0.50f) || (modalBack && runBack), SDL_BUTTON_RIGHT);
         syncKey(g_ctrlPrev.shift, (in.gripL > 0.50f) || sprintStick || s_dtRun || (!modalBack && g_bindMap[1] != 1 && runBack), SDL_SCANCODE_LSHIFT, SDLK_LSHIFT);
         syncKey(g_ctrlPrev.keyE,  in.gripR > 0.50f, SDL_SCANCODE_E, SDLK_e);

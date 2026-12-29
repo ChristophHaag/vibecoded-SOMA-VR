@@ -60,4 +60,10 @@ void ArmBodyCapture(bool enable);
 // Access registered Aux Area forwarding parent for proximity interaction.
 void* FindAuxParentForBody(void* areaBodyWrapper);
 
+// Terminal direct-touch cursor & click state (driven by VRTERM + terminal_sweep_hr/terminal_touch_hs).
+void OnImGuiSendVirtPos(void* imgui);
+bool GetTerminalTouchState(float outVirtPos[2], bool* outClickDown);
+bool IsTerminalSurfaceActive();
+bool IsWorldControlsAllowedInTerminal();
+
 } // namespace vrinteract

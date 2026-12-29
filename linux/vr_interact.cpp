@@ -12,6 +12,32 @@
 #include <sys/mman.h>
 #include <unistd.h>
 
+// Directly share Windows terminal fingertip sweep and touch edge retention
+// (source/terminal_sweep_hr.inc and source/terminal_touch_hs.inc) untouched.
+namespace term_core {
+using i32 = int32_t;
+using u32 = uint32_t;
+constexpr float H576BO_FRONT_RELEASE_SKIN_M = 0.018f;
+constexpr float H576BP_SURFACE_CAPTURE_M    = 0.014f;
+static bool  h9_good(float x, float lim) { return std::isfinite(x) && x > -lim && x < lim; }
+static float h10_dot(const float a[3], const float b[3]) { return a[0]*b[0] + a[1]*b[1] + a[2]*b[2]; }
+struct H576BOTerminalSurface {
+    float p0[3], uSpan[3], vSpan[3], normal[3];
+    float virtualSize[2], virtualOffset[2];
+    bool  hasMeshUV;
+    float uv0[2], uvU[2], uvV[2];
+};
+static H576BOTerminalSurface g_h576boTerminalSurface{};
+struct S26HRTerminalSample {
+    float u, v, p, r, sweepSide;
+    u32   frame, generation;
+    const void* gui;
+    i32   valid;
+};
+#include "../source/terminal_sweep_hr.inc"
+#include "../source/terminal_touch_hs.inc"
+} // namespace term_core
+
 namespace vrinteract {
 
 // Verified Linux Soma_NoSteam.bin.x86_64 offsets:
@@ -123,6 +149,23 @@ struct SolidContactEntry {
 };
 static SolidContactEntry g_solidContacts[32]{};
 
+// Milestone 8: 3D terminal surface + fingertip touch, handheld pad (VRPAD), readables (VRREAD)
+static std::atomic<bool> g_termSurfaceValid{false};
+static uint32_t g_termGeneration = 0;
+static uint32_t g_termFrame = 0;
+static int      g_guiCaptureMode = 0; // 0=none, 1=terminal, 2=prop
+static void*    g_termImGui = nullptr;
+static term_core::S26HRTerminalSample g_termSamples[2]{};
+static bool     g_termTouchActive = false;
+static bool     g_termTouchClick  = false;
+static bool     g_termTouchPrevDown = false;
+static float    g_termTouchVirt[2] = {0.0f, 0.0f};
+static std::atomic<bool> g_worldCtrlAllowed{false};
+static std::atomic<bool> g_keyTermAllowed{false};
+static char     g_padName[128] = {};
+static bool     g_padActive = false;
+static bool     g_readCapture = false;
+
 static std::mutex g_stateMutex;
 
 static const void* RawFromWrapper(void* wrapper) {
@@ -221,6 +264,20 @@ void ResetMapState(const char* reason) {
     g_rockerMain = {};
     g_rockerMainValid = false;
     for (auto& s : g_solidContacts) s = {};
+    g_termSurfaceValid.store(false, std::memory_order_release);
+    ++g_termGeneration;
+    g_guiCaptureMode = 0;
+    g_termImGui = nullptr;
+    for (auto& s : g_termSamples) s = {};
+    term_core::g_s26hsTouch = {};
+    g_termTouchActive = false;
+    g_termTouchClick  = false;
+    g_termTouchPrevDown = false;
+    g_worldCtrlAllowed.store(false, std::memory_order_release);
+    g_keyTermAllowed.store(false, std::memory_order_release);
+    g_padName[0] = '\0';
+    g_padActive = false;
+    g_readCapture = false;
     if (g_log && reason) g_log("VR interact: map state reset (%s)", reason);
 }
 
@@ -251,6 +308,74 @@ void* FindAuxParentForBody(void* areaBodyWrapper) {
         }
     }
     return nullptr;
+}
+
+void OnImGuiSendVirtPos(void* imgui) {
+    if (g_guiCaptureMode != 0 && imgui) {
+        g_termImGui = imgui;
+    }
+}
+
+bool GetTerminalTouchState(float outVirtPos[2], bool* outClickDown) {
+    std::lock_guard<std::mutex> lk(g_stateMutex);
+    if (!g_termTouchActive) {
+        if (outClickDown) *outClickDown = false;
+        return false;
+    }
+    if (outVirtPos) {
+        outVirtPos[0] = g_termTouchVirt[0];
+        outVirtPos[1] = g_termTouchVirt[1];
+    }
+    if (outClickDown) *outClickDown = g_termTouchClick;
+    return true;
+}
+
+bool IsTerminalSurfaceActive() {
+    return g_termSurfaceValid.load(std::memory_order_acquire);
+}
+
+bool IsWorldControlsAllowedInTerminal() {
+    return g_worldCtrlAllowed.load(std::memory_order_acquire);
+}
+
+static bool ParseTerminalSurfaceCSV(const char* csv, term_core::H576BOTerminalSurface* out) {
+    if (!csv || !csv[0] || !out) return false;
+    float v[22] = {};
+    int n = 0;
+    const char* p = csv;
+    while (*p && n < 22) {
+        char* end = nullptr;
+        v[n] = std::strtof(p, &end);
+        if (end == p || !std::isfinite(v[n])) return false;
+        ++n;
+        p = end;
+        if (*p == ',') ++p;
+        else if (*p != '\0') return false;
+    }
+    if (n < 16) return false;
+    *out = {};
+    for (int i = 0; i < 3; ++i) {
+        out->p0[i]     = v[i];
+        out->uSpan[i]  = v[3 + i];
+        out->vSpan[i]  = v[6 + i];
+        out->normal[i] = v[9 + i];
+    }
+    out->virtualSize[0]   = v[12];
+    out->virtualSize[1]   = v[13];
+    out->virtualOffset[0] = v[14];
+    out->virtualOffset[1] = v[15];
+    if (n >= 22) {
+        out->hasMeshUV = true;
+        out->uv0[0] = v[16]; out->uv0[1] = v[17];
+        out->uvU[0] = v[18]; out->uvU[1] = v[19];
+        out->uvV[0] = v[20]; out->uvV[1] = v[21];
+    }
+    float uu = term_core::h10_dot(out->uSpan, out->uSpan);
+    float vv = term_core::h10_dot(out->vSpan, out->vSpan);
+    float nn = term_core::h10_dot(out->normal, out->normal);
+    if (uu < 0.000025f || vv < 0.000025f || uu > 100.0f || vv > 100.0f || nn < 0.25f || nn > 2.25f) return false;
+    if (out->virtualSize[0] < 16.0f || out->virtualSize[1] < 16.0f) return false;
+    return true;
 }
 
 static bool ParseU32(const char* s, uint32_t* out) {
@@ -294,9 +419,86 @@ void Tick(const HandSample hands[2], const float headWorldPos[3], float dt) {
     if (!g_cb.isGameplayVR || !g_cb.isGameplayVR()) return;
     if (g_cb.isPaused && g_cb.isPaused()) return;
     if (g_cb.isCutsceneHidden && g_cb.isCutsceneHidden()) return;
-    if (g_cb.getPlayerState && g_cb.getPlayerState() != 0) return;
-
+    const int pState = g_cb.getPlayerState ? g_cb.getPlayerState() : 0;
     const float scale = g_cb.getWorldScale ? g_cb.getWorldScale() : 1.0f;
+
+    // 0) Direct fingertip touch on 3D terminal / handheld tablet screens (sharing terminal_sweep_hr & terminal_touch_hs)
+    if (g_termSurfaceValid.load(std::memory_order_acquire) && (pState == 8 || pState == 9)) {
+        std::lock_guard<std::mutex> lk(g_stateMutex);
+        ++g_termFrame;
+        const auto& S = term_core::g_h576boTerminalSurface;
+        const float uu = term_core::h10_dot(S.uSpan, S.uSpan);
+        const float vv = term_core::h10_dot(S.vSpan, S.vSpan);
+        const float nLen = std::sqrt(term_core::h10_dot(S.normal, S.normal));
+        const void* guiTag = g_termImGui ? g_termImGui : (const void*)&g_termGeneration;
+
+        bool anyHover = false;
+        bool anyPress = false;
+        int  pressHand = -1;
+        float bestVirt[2] = { g_termTouchVirt[0], g_termTouchVirt[1] };
+
+        if (uu > 1e-6f && vv > 1e-6f && nLen > 1e-4f) {
+            const float invN = 1.0f / nLen;
+            const float skinR = 0.012f * scale;
+            // Check right hand first, then left hand.
+            for (int idx = 0; idx < 2; ++idx) {
+                const int h = (idx == 0) ? 1 : 0;
+                if (!hands[h].valid) { g_termSamples[h].valid = 0; continue; }
+                float rel[3] = {
+                    hands[h].tipPos[0] - S.p0[0],
+                    hands[h].tipPos[1] - S.p0[1],
+                    hands[h].tipPos[2] - S.p0[2]
+                };
+                float u = term_core::h10_dot(rel, S.uSpan) / uu;
+                float v = term_core::h10_dot(rel, S.vSpan) / vv;
+                float p = term_core::h10_dot(rel, S.normal) * invN;
+
+                int hit = term_core::s26hr_terminal_sample(&g_termSamples[h], &u, &v, &p, skinR,
+                                                           g_termFrame, g_termGeneration, guiTag, scale);
+                if (u >= -0.05f && u <= 1.05f && v >= -0.05f && v <= 1.05f && std::fabs(p) <= 0.14f * scale) {
+                    float cu = std::max(0.0f, std::min(1.0f, u));
+                    float cv = std::max(0.0f, std::min(1.0f, v));
+                    if (S.hasMeshUV) {
+                        float mu = S.uv0[0] + S.uvU[0] * cu + S.uvV[0] * cv;
+                        float mv = S.uv0[1] + S.uvU[1] * cu + S.uvV[1] * cv;
+                        cu = std::max(0.0f, std::min(1.0f, mu));
+                        cv = std::max(0.0f, std::min(1.0f, mv));
+                    }
+                    bestVirt[0] = S.virtualOffset[0] + cu * S.virtualSize[0];
+                    bestVirt[1] = S.virtualOffset[1] + cv * S.virtualSize[1];
+                    anyHover = true;
+                    if (hit > 0) {
+                        anyPress = true;
+                        pressHand = h;
+                    }
+                    break;
+                }
+            }
+        }
+        int kind = 0;
+        if (anyPress && !g_termTouchPrevDown)      kind = 1; // rising edge
+        else if (anyPress && g_termTouchPrevDown)  kind = 3; // held
+        else if (!anyPress && g_termTouchPrevDown) kind = 2; // release
+        bool click = (term_core::s26hs_touch_edge(&term_core::g_s26hsTouch, kind, 1, dt) != 0);
+        if (kind == 1 && pressHand >= 0 && g_cb.pulseHaptic) {
+            g_cb.pulseHaptic(pressHand, 0.28f, 0.022f);
+        }
+        g_termTouchPrevDown = anyPress;
+        g_termTouchActive   = anyHover;
+        g_termTouchClick    = click;
+        g_termTouchVirt[0]  = bestVirt[0];
+        g_termTouchVirt[1]  = bestVirt[1];
+        (void)&term_core::s26hs_touch_consumed;
+    } else if (g_termTouchActive || g_termTouchPrevDown) {
+        std::lock_guard<std::mutex> lk(g_stateMutex);
+        g_termTouchActive = false;
+        g_termTouchClick  = false;
+        g_termTouchPrevDown = false;
+        term_core::g_s26hsTouch = {};
+    }
+
+    if (pState != 0 && !(pState == 8 && g_worldCtrlAllowed.load(std::memory_order_acquire))) return;
+
     const float touchDist = 0.028f * scale;
     const float rearmDist = 0.065f * scale;
 
@@ -507,6 +709,99 @@ bool HandleToken(void* script, const char* obj, const char* cls, const char* fn,
                 }
             }
         }
+        *outResult = false;
+        return true;
+    }
+
+    if (std::strcmp(obj, "VRTERM") == 0) {
+        std::lock_guard<std::mutex> lk(g_stateMutex);
+        if (!fn || !fn[0]) { *outResult = false; return true; }
+        if (fn[0] == 'L' || fn[0] == 'X') {
+            g_termSurfaceValid.store(false, std::memory_order_release);
+            ++g_termGeneration;
+            g_termImGui = nullptr;
+            g_termTouchActive = false;
+            g_termTouchClick  = false;
+            g_termTouchPrevDown = false;
+            for (auto& s : g_termSamples) s = {};
+            *outResult = true;
+            return true;
+        }
+        if (fn[0] == 'B' || fn[0] == 'U') {
+            term_core::H576BOTerminalSurface tmp{};
+            if (!ParseTerminalSurfaceCSV(cls, &tmp)) {
+                g_termSurfaceValid.store(false, std::memory_order_release);
+                *outResult = false;
+                return true;
+            }
+            term_core::g_h576boTerminalSurface = tmp;
+            if (fn[0] == 'B') {
+                ++g_termGeneration;
+                for (auto& s : g_termSamples) s = {};
+                g_termTouchPrevDown = false;
+            }
+            g_termSurfaceValid.store(true, std::memory_order_release);
+            *outResult = true;
+            return true;
+        }
+        *outResult = false;
+        return true;
+    }
+
+    if (std::strcmp(obj, "VRGUI") == 0) {
+        if (fn && fn[0] == 'E')      { g_guiCaptureMode = 0; *outResult = true; return true; }
+        if (fn && fn[0] == 'C')      { g_guiCaptureMode = 1; *outResult = true; return true; }
+        if (fn && fn[0] == 'R')      { g_guiCaptureMode = 2; *outResult = true; return true; }
+        *outResult = false;
+        return true;
+    }
+
+    if (std::strcmp(obj, "VRTPRES") == 0) {
+        *outResult = g_termSurfaceValid.load(std::memory_order_acquire);
+        return true;
+    }
+
+    if (std::strcmp(obj, "VRWCTRL") == 0) {
+        g_worldCtrlAllowed.store(fn && fn[0] == 'Y', std::memory_order_release);
+        *outResult = true;
+        return true;
+    }
+
+    if (std::strcmp(obj, "VRKEYTERM") == 0) {
+        g_keyTermAllowed.store(fn && fn[0] == 'Y', std::memory_order_release);
+        *outResult = true;
+        return true;
+    }
+
+    if (std::strcmp(obj, "VRPAD") == 0) {
+        std::lock_guard<std::mutex> lk(g_stateMutex);
+        if (!cls || !cls[0] || !fn || !fn[0]) { *outResult = false; return true; }
+        if (fn[0] == 'B') {
+            if (g_padActive && std::strcmp(g_padName, cls) != 0) { *outResult = false; return true; }
+            std::strncpy(g_padName, cls, sizeof(g_padName) - 1);
+            g_padName[sizeof(g_padName) - 1] = '\0';
+            g_padActive = true;
+            *outResult = true;
+            return true;
+        }
+        if (!g_padActive || std::strcmp(g_padName, cls) != 0) { *outResult = false; return true; }
+        if (fn[0] == 'L') { g_padActive = false; g_padName[0] = '\0'; *outResult = true; return true; }
+        if (fn[0] == 'Q') { *outResult = g_padActive; return true; }
+        *outResult = false;
+        return true;
+    }
+
+    if (std::strcmp(obj, "VRREAD") == 0) {
+        if (!fn || !fn[0]) { *outResult = false; return true; }
+        if (fn[0] == 'B') { g_readCapture = true;  *outResult = true;  return true; }
+        if (fn[0] == 'C') { g_readCapture = false; *outResult = true;  return true; }
+        if (fn[0] == 'P') { g_readCapture = false; *outResult = true;  return true; }
+        if (fn[0] == 'S' || std::strcmp(fn, "REMOTE") == 0) { *outResult = false; return true; }
+        *outResult = false;
+        return true;
+    }
+
+    if (std::strcmp(obj, "VRSOCKETHELD") == 0) {
         *outResult = false;
         return true;
     }
