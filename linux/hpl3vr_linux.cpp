@@ -20,6 +20,7 @@
 #include <ctime>
 #include <deque>
 #include <dlfcn.h>
+#include <filesystem>
 #include <mutex>
 
 // ------------------------------------------------------------------ logging
@@ -194,6 +195,9 @@ static std::atomic<bool> g_deathRetry{false};
 static bool  g_deathNeutral = false;
 static std::atomic<float> g_moveAnalogX{0.0f};
 static std::atomic<float> g_moveAnalogY{0.0f};
+static std::mutex g_tearPullMutex;
+static float g_tearPullDelta[3] = {0.0f, 0.0f, 0.0f};
+static bool  g_tearPullValid = false;
 
 // GCC 4.8 libstdc++ COW std::basic_string<CharT> stack helper (24-byte header before data).
 // Negative refcount (-1 = leaked/unsharable) forces SOMA's _M_grab to deep-copy instead of
@@ -869,160 +873,24 @@ static void d_LoadResDirs(void* resources, const void* fileStr, bool addMain, bo
     const char* assetDir = getenv("HPL3VR_ASSETS_DIR");
     if (!assetDir || !assetDir[0]) return;
 
-    // Non-destructively overlay SOMA-VR's in-game VR Settings menu + welcome graphic
-    // in memory via cFileSearcher::AddFile(..., abReplace=true) without touching SOMA's install dir.
-    static const char* kOverlayFiles[] = {
-        "core/shaders/hpsl/deferred_base_vtx.hpsl",
-        "core/shaders/hpsl/game_edge_glow.hpsl",
-        "script/agents/Agent_SwimBot.hps",
-        "script/areas/Area_InteractAux.hps",
-        "script/areas/Area_Sticky.hps",
-        "script/base/InputHandler.hps",
-        "script/custom_depth/agent_construct_theta.hps",
-        "script/custom_depth/agent_flesher.hps",
-        "script/custom_depth/agent_roomba.hps",
-        "script/custom_depth/agent_swimbot_leviathan.hps",
-        "script/custom_depth/helper_custom_depth.hps",
-        "script/custom_depth/helper_custom_depth_imgui/helper_imgui_options.hps",
-        "script/custom_depth/prop_catherine_tool.hps",
-        "script/custom_depth/prop_omnitool_panel.hps",
-        "script/custom_depth/prop_omnitool_slot.hps",
-        "script/custom_depth/vr_omni_authored_callbacks.hps",
-        "script/effects/Effect_ChromaticAberration.hps",
-        "script/effects/Effect_ImageTrail.hps",
-        "script/effects/Effect_LensDistortion.hps",
-        "script/effects/Effect_RadialBlur.hps",
-        "script/effects/Effect_Shake.hps",
-        "script/effects/Effect_TimeGlitch.hps",
-        "script/effects/Effect_VideoDistortion.hps",
-        "script/helpers/helper_imgui.hps",
-        "script/helpers/helper_map.hps",
-        "script/helpers/helper_native_gamepad.hps",
-        "script/helpers/helper_player.hps",
-        "script/helpers/helper_vr_escape_hw.hps",
-        "script/helpers/helper_vr_guidance_hr.hps",
-        "script/helpers/helper_vr_phone_q.hps",
-        "script/helpers/helper_vr_roomscale_hr.hps",
-        "script/helpers/helper_vr_seat_hu.hps",
-        "script/helpers/helper_vr_traversal_hy.hps",
-        "script/modules/DistortionEffectsHandler.hps",
-        "script/modules/EyeTrackingHandler.hps",
-        "script/modules/GameOverHandler.hps",
-        "script/modules/HighlightEffectHandler.hps",
-        "script/modules/HintHandler.hps",
-        "script/modules/MenuHandler.hps",
-        "script/modules/PlayerEnergyHandler.hps",
-        "script/modules/PlayerHandsHandler.hps",
-        "script/modules/PlayerToolHandler.hps",
-        "script/player/MoveState_Normal.hps",
-        "script/player/Player.hps",
-        "script/player/PlayerState_Conversation.hps",
-        "script/player/PlayerState_CustomControls.hps",
-        "script/player/PlayerState_Interact.hps",
-        "script/player/PlayerState_Interact_Grab.hps",
-        "script/player/PlayerState_Interact_HandheldTerminal.hps",
-        "script/player/PlayerState_Interact_Push.hps",
-        "script/player/PlayerState_Interact_Terminal.hps",
-        "script/player/PlayerState_InteractiveCameraAnimation.hps",
-        "script/props/Prop_Button.hps",
-        "script/props/Prop_EnergySource.hps",
-        "script/props/Prop_Grab.hps",
-        "script/props/Prop_HandheldTerminal.hps",
-        "script/props/Prop_LevelDoor.hps",
-        "script/props/Prop_Lever.hps",
-        "script/props/Prop_MovingButton.hps",
-        "script/props/Prop_PhysicsSlideDoor.hps",
-        "script/props/Prop_Push.hps",
-        "script/props/Prop_Readable.hps",
-        "script/props/Prop_SwingDoor.hps",
-        "script/props/Prop_Tear.hps",
-        "script/props/Prop_Terminal.hps",
-        "script/props/Prop_Tool.hps",
-        "script/props/Prop_VRTracerCap.hps",
-        "script/props/Prop_Wheel.hps",
-        "entities/oceanbottom/tech/02_04_computer_relaystation/02_04_computer_relaystation_screen.ent",
-        "entities/oceanbottom/tech/computer_panels_overgrown/computer_panel_medium_overgrown_GUI.ent",
-        "entities/oceanbottom/tech/computer_panels_rusty/computer_panels_rusty_med_GUI.ent",
-        "entities/oceanbottom/tech/computer_panels_rusty/computer_panels_rusty_small_GUI.ent",
-        "entities/oceanbottom/tech/computer_parts_station/computer_parts_station_screen_terminal.ent",
-        "entities/oceanbottom/terminals/high_pressure_terminal/high_pressure_terminal.ent",
-        "entities/shipwreck/tech/computer_cargo_terminal/computer_cargo_terminal.ent",
-        "entities/soma_vr/guidance/guide.dds",
-        "entities/soma_vr/guidance/guide.mat",
-        "entities/soma_vr/s26c/tracer_cap.ent",
-        "entities/soma_vr/s26f/hand_deepsea_left.dae",
-        "entities/soma_vr/s26f/hand_deepsea_left.msh",
-        "entities/soma_vr/s26f/hand_deepsea_mutilated_left.dae",
-        "entities/soma_vr/s26f/hand_deepsea_mutilated_left.msh",
-        "entities/soma_vr/s26f/hand_deepsea_mutilated_right.dae",
-        "entities/soma_vr/s26f/hand_deepsea_mutilated_right.msh",
-        "entities/soma_vr/s26f/hand_deepsea_right.dae",
-        "entities/soma_vr/s26f/hand_deepsea_right.msh",
-        "entities/soma_vr/s26f/hand_diving_left.dae",
-        "entities/soma_vr/s26f/hand_diving_left.msh",
-        "entities/soma_vr/s26f/hand_diving_right.dae",
-        "entities/soma_vr/s26f/hand_diving_right.msh",
-        "entities/soma_vr/s26f/hand_human_left.dae",
-        "entities/soma_vr/s26f/hand_human_left.msh",
-        "entities/soma_vr/s26f/hand_human_right.dae",
-        "entities/soma_vr/s26f/hand_human_right.msh",
-        "entities/soma_vr/s26f/hands_deepsea.dds",
-        "entities/soma_vr/s26f/hands_deepsea.mat",
-        "entities/soma_vr/s26f/hands_deepsea_mutilated.dds",
-        "entities/soma_vr/s26f/hands_deepsea_mutilated.mat",
-        "entities/soma_vr/s26f/hands_diving.dds",
-        "entities/soma_vr/s26f/hands_diving.mat",
-        "entities/soma_vr/s26f/hands_human_skin.dds",
-        "entities/soma_vr/s26f/hands_human_skin.mat",
-        "entities/soma_vr/s26f/wrist_cap.dds",
-        "entities/soma_vr/s26f/wrist_cap.mat",
-        "entities/vr/PanelChip_Physical.ent",
-        "entities/station/gameplay/omnitool/brainchip.ent",
-        "entities/station/lab/beaker/lab_env.dds",
-        "entities/station/lab/beaker_large_w_algae/lab_env.dds",
-        "entities/station/lab/flask/lab_env.dds",
-        "entities/station/lab/testtube_rack/lab_env.dds",
-        "entities/station/ornaments/water_bottle/lab_env.dds",
-        "entities/station/special/01_05_transporter_passenger/01_05_transporter_passenger_destinationpicker.ent",
-        "entities/station/special/02_07_power_pump/02_07_power_pump_button.ent",
-        "entities/station/special/04_02_lindwall_heartmonitor/04_02_lindwall_heartmonitor.ent",
-        "entities/station/special/05_01_info_terminal/05_01_info_terminal_GUI.ent",
-        "entities/station/tech/computer_dive_preperation/computer_dive_preparation_terminal.ent",
-        "entities/station/tech/computer_laptop_modded/computer_laptop_modded_GUI.ent",
-        "entities/station/tech/computer_parts_xx/computer_parts_monitor_swivvel_GUI.ent",
-        "entities/station/tech/monitor_theta/monitor_theta_GUI.ent",
-        "entities/station/terminals/ark_testing_terminal/ark_testing_terminal.ent",
-        "entities/station/terminals/computer_ceiling_terminal/computer_ceiling_terminal.ent",
-        "entities/station/terminals/computer_ceiling_terminal/computer_ceiling_terminal_centered.ent",
-        "entities/station/terminals/computer_panel_terminal/computer_panel_large_GUI.ent",
-        "entities/station/terminals/computer_panel_terminal/computer_panel_medium_GUI.ent",
-        "entities/station/terminals/computer_panel_terminal/computer_panel_medium_white_GUI.ent",
-        "entities/station/terminals/computer_systemcontrol/computer_systemcontrol.ent",
-        "entities/station/terminals/monitor_theta_terminal/monitor_theta_terminal.ent",
-        "entities/station/terminals/terminal_freestanding/05_02_terminal_freestaning.ent",
-        "entities/station/terminals/terminal_freestanding/terminal_freestaning.ent",
-        "entities/station/terminals/theta_panel_terminal/theta_panel_nobase_terminaln.ent",
-        "entities/station/terminals/theta_panel_terminal/theta_panel_nobase_terminaln_elevator.ent",
-        "entities/urban/tech/computer_laptop/computer_laptop.ent",
-        "entities/vr/phone_q.ent",
-        "entities/vr/s26az/02_03_delta_02_04_computer_relaystation_broken.ent",
-        "entities/vr/s26az/03_01_omicron_outside_computer_table_small.ent",
-        "entities/vr/s26az/03_02_omicron_inside_computer_dive_preparation_screen.ent",
-        "entities/vr/s26az/03_02_omicron_inside_computer_table_flesher.ent",
-        "entities/vr/s26az/04_02_tau_inside_terminal_airlock_tau_large.ent",
-        "entities/vr/s26az/04_03_tau_escape_terminal_airlock_tau_large.ent",
-        "graphics/soma_vr/welcome_body.png",
-    };
+    // Non-destructively overlay all SOMA-VR runtime assets (core shaders, scripts,
+    // entities, graphics, and campaign map overrides) in memory via cFileSearcher::AddFile
+    // without modifying SOMA's Steam installation directory.
+    static const char* kOverlaySubdirs[] = { "core", "script", "entities", "graphics", "maps" };
     int added = 0;
-    for (const char* rel : kOverlayFiles) {
-        char full[1024];
-        std::snprintf(full, sizeof(full), "%s/%s", assetDir, rel);
-        FILE* f = fopen(full, "rb");
-        if (!f) continue;
-        fclose(f);
-        CowStringBuf<wchar_t, 1024> ws(full);
-        p_FileSearcherAdd(fs, ws.stdStrPtr(), false, true);
-        ++added;
+    std::error_code ec;
+    for (const char* sub : kOverlaySubdirs) {
+        std::filesystem::path dir = std::filesystem::path(assetDir) / sub;
+        if (!std::filesystem::is_directory(dir, ec)) continue;
+        for (auto it = std::filesystem::recursive_directory_iterator(dir, ec);
+             !ec && it != std::filesystem::recursive_directory_iterator(); it.increment(ec)) {
+            if (!it->is_regular_file(ec)) continue;
+            std::string full = it->path().string();
+            if (full.size() >= 1020) continue;
+            CowStringBuf<wchar_t, 1024> ws(full.c_str());
+            p_FileSearcherAdd(fs, ws.stdStrPtr(), false, true);
+            ++added;
+        }
     }
     if (added > 0) {
         Log("Mounted %d non-destructive runtime overlay files from %s", added, assetDir);
@@ -1921,6 +1789,26 @@ static void d_InputHandlerUpdate(void* self, float dt) {
         if (std::fabs(mx) > 0.01f || std::fabs(my) > 0.01f) {
             const float moveVec[3] = { mx, my, 0.0f };
             p_BroadcastAnalog(*p_gpBase, 1 /* eAnalogType_Move */, moveVec);
+        }
+        // Dispatch world-space 3D hand pull delta packet to PlayerState_Interact_Tear (state 7)
+        if (g_playerState.load(std::memory_order_relaxed) == 7) {
+            float td[3] = {};
+            bool have = false;
+            {
+                std::lock_guard<std::mutex> lk(g_tearPullMutex);
+                if (g_tearPullValid) {
+                    std::memcpy(td, g_tearPullDelta, sizeof(td));
+                    g_tearPullDelta[0] = g_tearPullDelta[1] = g_tearPullDelta[2] = 0.0f;
+                    g_tearPullValid = false;
+                    have = true;
+                }
+            }
+            if (have && (td[0]*td[0] + td[1]*td[1] + td[2]*td[2]) > 1e-8f) {
+                const float p1[3] = { td[0], td[1],  5756.0f };
+                const float p2[3] = { td[2], 0.0f,  -5756.0f };
+                p_BroadcastAnalog(*p_gpBase, 0 /* eAnalogType_Look */, p1);
+                p_BroadcastAnalog(*p_gpBase, 0 /* eAnalogType_Look */, p2);
+            }
         }
     }
 }
@@ -3343,6 +3231,18 @@ static void UpdateControllerInput() {
                 float dpx = hx - s_prevDragPos[0];
                 float dpy = hy - s_prevDragPos[1];
                 float dpz = hz - s_prevDragPos[2];
+                // Feed exact world-space 3D hand pull delta for PlayerState_Interact_Tear (state 7)
+                if (pState == 7) {
+                    const float cby = std::cos(g_curPlayerYaw), sby = std::sin(g_curPlayerYaw);
+                    float wdx = ( cby * dpx + sby * dpz) * g_worldScale;
+                    float wdy = dpy * g_worldScale;
+                    float wdz = (-sby * dpx + cby * dpz) * g_worldScale;
+                    std::lock_guard<std::mutex> lk(g_tearPullMutex);
+                    g_tearPullDelta[0] += wdx;
+                    g_tearPullDelta[1] += wdy;
+                    g_tearPullDelta[2] += wdz;
+                    g_tearPullValid = true;
+                }
                 // Project hand motion into the HMD's horizontal yaw frame.
                 float hYaw = 0.0f;
                 const xrs::EyeView& ev0 = g_xr.View(0);
