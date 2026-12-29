@@ -40,6 +40,7 @@ struct HandFrame {
     float worldPos[3]  = {}; // World-space palm pos
     float worldRotRM[9] = {1,0,0, 0,1,0, 0,0,1};
     float grip         = 0.0f;
+    float trigger      = 0.0f;
 };
 bool Tick(const HandFrame hands[2], const float headLocalPos[3], float torsoYaw,
           const float headWorldPos[3], bool recallButtonDown, double nowSec);

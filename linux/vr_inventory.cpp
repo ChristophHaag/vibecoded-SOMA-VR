@@ -126,6 +126,7 @@ static bool                  g_recallBtnArmed = false;
 // Shoulder gesture tracking
 static bool   g_prevInSlot[2] = {false, false};
 static bool   g_prevGrip[2]   = {false, false};
+static bool   g_prevGrab[2]   = {false, false};
 static double g_lastBuzz[2]   = {0.0, 0.0};
 static double g_lastActionSec = 0.0;
 static float  g_lastHeadW[3]  = {};
@@ -359,10 +360,12 @@ bool Tick(const HandFrame hands[2], const float headLocalPos[3], float torsoYaw,
             const bool inLeftSlot  = g_cb.inShoulderSlot(0, headLocalPos, torsoYaw, hands[h].localPos, scale);
             const bool inRightSlot = g_cb.inShoulderSlot(1, headLocalPos, torsoYaw, hands[h].localPos, scale);
             const int slot = inRightSlot ? 1 : (inLeftSlot ? 0 : -1);
-            const bool gripNow = (hands[h].grip > 0.60f);
+            const bool gripNow  = (hands[h].grip > 0.60f);
             const bool gripRise = gripNow && !g_prevGrip[h];
-            const bool gripFall = !gripNow && g_prevGrip[h];
             g_prevGrip[h] = gripNow;
+            const bool grabNow  = gripNow || (hands[h].trigger > 0.35f);
+            const bool grabFall = !grabNow && g_prevGrab[h];
+            g_prevGrab[h] = grabNow;
 
             const void* heldBody = g_cb.getHeldBody ? g_cb.getHeldBody(h) : nullptr;
             bool isHoldingOmni = false;
@@ -388,15 +391,15 @@ bool Tick(const HandFrame hands[2], const float headLocalPos[3], float torsoYaw,
 
             if ((nowSec - g_lastActionSec) < 0.35) continue;
 
-            // Stow on release inside shoulder slot
-            if (gripFall && slot == 1 && isHoldingOmni && g_cb.runGlobalFunc) {
+            // Stow on release inside shoulder slot (whether held by Grip or Trigger)
+            if (grabFall && slot == 1 && isHoldingOmni && g_cb.runGlobalFunc) {
                 if (g_cb.releaseBody) g_cb.releaseBody(heldBody);
                 if (g_cb.runGlobalFunc("PlayerToolHandler", "", "_Global_VROmniShoulderStoreOwned")) {
                     if (g_cb.pulseHaptic) g_cb.pulseHaptic(h, 0.40f, 0.035f);
                     g_lastActionSec = nowSec;
                     consumedShoulder = true;
                 }
-            } else if (gripFall && slot == 0 && isHoldingKey && g_cb.runGlobalFunc) {
+            } else if (grabFall && slot == 0 && isHoldingKey && g_cb.runGlobalFunc) {
                 g_stowSelectBody = heldBody;
                 if (g_cb.releaseBody) g_cb.releaseBody(heldBody);
                 bool ok = g_cb.runGlobalFunc("PlayerToolHandler", "cScrPlayerToolHandler", "_Global_VRShoulderStoreTool");
@@ -462,34 +465,71 @@ bool HandleToken(const char* obj, const char* cls, const char* fn, bool* outResu
     }
 
     if (std::strcmp(obj, "VROMNI") == 0) {
-        std::lock_guard<std::mutex> lk(g_mu);
-        const char op = fn[0];
-        if (cls[0] && (op == 'P' || op == 'I' || op == 'D' || op == 'G' || op == 'S' || op == 'H')) {
-            CopyStr(g_omniName, sizeof(g_omniName), cls);
+        const void* latchOmni = nullptr;
+        char latchName[192] = {};
+        int latchHand = -1;
+        HandFrame latchHf{};
+        {
+            std::lock_guard<std::mutex> lk(g_mu);
+            const char op = fn[0];
+            if (cls[0] && (op == 'P' || op == 'I' || op == 'D' || op == 'G' || op == 'S' || op == 'H')) {
+                CopyStr(g_omniName, sizeof(g_omniName), cls);
+            }
+            switch (op) {
+                case 'P': g_omniState = kOmniHolster; break;
+                case 'I':
+                    g_omniState = kOmniInserted;
+                    if (g_omniRaw && g_cb.releaseBody) g_cb.releaseBody(g_omniRaw);
+                    g_omniRaw = nullptr; g_omniWrap = nullptr; g_omniOwner = nullptr;
+                    break;
+                case 'D': g_omniState = kOmniFree; break;
+                case 'G':
+                case 'R': {
+                    g_omniState = kOmniDrawing;
+                    if (g_omniRaw) {
+                        int pick = -1;
+                        if (op == 'R' && g_retrieveHandPending >= 0 && g_retrieveHandPending < 2 &&
+                            g_lastHands[g_retrieveHandPending].valid) {
+                            pick = g_retrieveHandPending;
+                        } else if (g_lastHands[1].valid && (g_lastHands[1].trigger > 0.30f || g_lastHands[1].grip > 0.40f)) {
+                            pick = 1;
+                        } else if (g_lastHands[0].valid && (g_lastHands[0].trigger > 0.30f || g_lastHands[0].grip > 0.40f)) {
+                            pick = 0;
+                        } else if (g_lastHands[1].valid) {
+                            pick = 1;
+                        } else if (g_lastHands[0].valid) {
+                            pick = 0;
+                        }
+                        if (pick >= 0) {
+                            latchOmni = g_omniRaw;
+                            CopyStr(latchName, sizeof(latchName), g_omniName[0] ? g_omniName : "OmniTool");
+                            latchHand = pick;
+                            latchHf = g_lastHands[pick];
+                        }
+                    }
+                    break;
+                }
+                case 'S':
+                    g_omniState = kOmniInserted;
+                    g_omniRaw = nullptr; g_omniWrap = nullptr; g_omniOwner = nullptr;
+                    break;
+                case 'H': g_omniState = kOmniHolster; break;
+                case 'F': g_omniState = kOmniFree; break;
+                case 'Y':
+                    ++g_omniStoreAcks;
+                    g_omniState = kOmniHolster;
+                    if (g_omniRaw && g_cb.releaseBody) g_cb.releaseBody(g_omniRaw);
+                    g_omniRaw = nullptr; g_omniWrap = nullptr; g_omniOwner = nullptr;
+                    break;
+                case 'U': case 'C': case 'X': default: break;
+            }
         }
-        switch (op) {
-            case 'P': g_omniState = kOmniHolster; break;
-            case 'I':
-                g_omniState = kOmniInserted;
-                if (g_omniRaw && g_cb.releaseBody) g_cb.releaseBody(g_omniRaw);
-                g_omniRaw = nullptr; g_omniWrap = nullptr; g_omniOwner = nullptr;
-                break;
-            case 'D': g_omniState = kOmniFree; break;
-            case 'G': g_omniState = kOmniDrawing; break;
-            case 'S':
-                g_omniState = kOmniInserted;
-                g_omniRaw = nullptr; g_omniWrap = nullptr; g_omniOwner = nullptr;
-                break;
-            case 'H': g_omniState = kOmniHolster; break;
-            case 'F': g_omniState = kOmniFree; break;
-            case 'R': g_omniState = kOmniDrawing; break;
-            case 'Y':
-                ++g_omniStoreAcks;
-                g_omniState = kOmniHolster;
-                if (g_omniRaw && g_cb.releaseBody) g_cb.releaseBody(g_omniRaw);
-                g_omniRaw = nullptr; g_omniWrap = nullptr; g_omniOwner = nullptr;
-                break;
-            case 'U': case 'C': case 'X': default: break;
+        if (latchOmni && latchHand >= 0 && g_cb.forceLatchBody &&
+            !IsBodyHeldByAnyHand(latchOmni)) {
+            if (g_cb.forceLatchBody(latchHand, latchOmni, latchHf.worldPos, latchHf.worldRotRM, latchName)) {
+                { std::lock_guard<std::mutex> lk(g_mu); g_omniState = kOmniHeld; }
+                if (g_cb.pulseHaptic) g_cb.pulseHaptic(latchHand, 0.40f, 0.035f);
+            }
         }
         *outResult = true;
         return true;
@@ -626,14 +666,37 @@ bool HandleToken(const char* obj, const char* cls, const char* fn, bool* outResu
             *outResult = true; return true;
         }
         if (op == 'I' || op == 'P') {
-            std::lock_guard<std::mutex> lk(g_mu);
-            if (g_chipRaw && g_chipOwner && CiEq(cls, g_chipName)) {
-                const char* logical = cls;
-                if (CiEq(cls, "securitychip_broken_1") || CiEq(cls, "securitychip_broken_2") ||
-                    CiEq(cls, "securitychip_broken_3") || CiEq(cls, "securitychip_broken_4")) {
-                    logical = "ConfigChipTool";
+            const void* latchChip = nullptr;
+            char latchName[96] = {};
+            int latchHand = -1;
+            HandFrame latchHf{};
+            {
+                std::lock_guard<std::mutex> lk(g_mu);
+                if (g_chipRaw && g_chipOwner && CiEq(cls, g_chipName)) {
+                    const char* logical = cls;
+                    if (CiEq(cls, "securitychip_broken_1") || CiEq(cls, "securitychip_broken_2") ||
+                        CiEq(cls, "securitychip_broken_3") || CiEq(cls, "securitychip_broken_4")) {
+                        logical = "ConfigChipTool";
+                    }
+                    RegisterInvItem(logical, cls, g_chipRaw, g_chipOwner, false);
+                    // Latch into hand on interactive pickup/regrab (only when Trigger or Grip is
+                    // actively held, so background save/map bootstrap never hijacks an empty hand).
+                    int pick = -1;
+                    if (g_lastHands[1].valid && (g_lastHands[1].trigger > 0.30f || g_lastHands[1].grip > 0.40f)) pick = 1;
+                    else if (g_lastHands[0].valid && (g_lastHands[0].trigger > 0.30f || g_lastHands[0].grip > 0.40f)) pick = 0;
+                    if (pick >= 0) {
+                        latchChip = g_chipRaw;
+                        CopyStr(latchName, sizeof(latchName), cls);
+                        latchHand = pick;
+                        latchHf = g_lastHands[pick];
+                    }
                 }
-                RegisterInvItem(logical, cls, g_chipRaw, g_chipOwner, false);
+            }
+            if (latchChip && latchHand >= 0 && g_cb.forceLatchBody &&
+                !IsBodyHeldByAnyHand(latchChip)) {
+                if (g_cb.forceLatchBody(latchHand, latchChip, latchHf.worldPos, latchHf.worldRotRM, latchName)) {
+                    if (g_cb.pulseHaptic) g_cb.pulseHaptic(latchHand, 0.40f, 0.035f);
+                }
             }
             *outResult = true; return true;
         }

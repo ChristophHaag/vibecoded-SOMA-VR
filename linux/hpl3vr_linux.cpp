@@ -580,6 +580,14 @@ static PFN_ScriptSetGlobalRet p_ScriptSetGlobalRet = nullptr;
 static PFN_MeshIsVisible     p_MeshIsVisible     = nullptr;
 static PFN_GetLightLevel     p_GetLightLevel     = nullptr;
 static PFN_AddEdgeGlow       p_AddEdgeGlow       = nullptr;
+using PFN_BodyGetJointNum    = int   (*)(void* body);
+using PFN_BodyGetJoint       = void* (*)(void* body, int idx);
+using PFN_NewtonGetMatrix    = void  (*)(const void* body, float* mtx);
+using PFN_NewtonGetMass      = void  (*)(const void* body, float* mass, float* ix, float* iy, float* iz);
+static PFN_BodyGetJointNum   p_BodyGetJointNum   = nullptr;
+static PFN_BodyGetJoint      p_BodyGetJoint      = nullptr;
+static PFN_NewtonGetMatrix   p_NewtonGetMatrix   = nullptr;
+static PFN_NewtonGetMass     p_NewtonGetMass     = nullptr;
 static void**                p_gpBase            = nullptr;
 static void*                 g_playerObj         = nullptr;
 static std::atomic<double>   g_scriptedHandsSeenTime{0.0};
@@ -603,10 +611,165 @@ static float g_closeupBackDir[3] = {0.0f, 0.0f, 1.0f};
 static bool  g_closeupDirCaptured = false;
 static float g_lastCamYaw = 0.0f, g_lastCamPitch = 0.0f;
 
+// Last interactable hit from d_GetClosestEntity (used to immediately latch Prop_Grab
+// bodies on SetupGrab and bind HPL3 joint frames for SwingDoor/Slide/Lever/Wheel).
+static std::mutex g_focusMutex;
+static void*      g_lastFocusBody = nullptr;
+static void*      g_lastFocusEnt  = nullptr;
+static float      g_lastFocusPos[3] = {};
+static char       g_lastFocusName[128] = {};
+
+// Latest world-space palm grip poses published from RenderViewport for 120Hz mechanism tracking.
+static std::mutex g_liveHandMutex;
+static bool       g_liveHandValid[2] = {false, false};
+static float      g_liveHandPos[2][3] = {};
+static float      g_liveHandRot[2][9] = { {1,0,0, 0,1,0, 0,0,1}, {1,0,0, 0,1,0, 0,0,1} };
+static std::atomic<float> g_mechStickX{0.0f};
+static std::atomic<float> g_mechStickY{0.0f};
+
+// Physical joint tracker for SwingDoor (5), Slide (4), Lever (6), Wheel (3).
+// Drives Windows PlayerState_Interact_RotateBase.hps (z=5/4/3) & Slide.hps (z=5755)
+// directly inside d_InputHandlerUpdate at full 120Hz logic rate.
+struct MechTrack {
+    bool        active        = false;
+    int         state         = 0;
+    int         hand          = 1;
+    const void* rawNewton     = nullptr;
+    float       pivot[3]      = {};
+    float       pin[3]        = {0.0f, 1.0f, 0.0f};
+    float       focusPos[3]   = {};
+    float       localAnchor[3]= {};
+    float       handStart[3]  = {};
+    float       prevHand[3]   = {};
+    float       prevRotRM[9]  = {1,0,0, 0,1,0, 0,0,1};
+    float       baseHandAlong = 0.0f;
+    float       baseBodyAlong = 0.0f;
+    float       baseAngle     = 0.0f;
+    bool        baseAngleOk   = false;
+    float       mass          = 10.0f;
+};
+static std::mutex        g_mechMutex;
+static MechTrack         g_mech{};
+static std::atomic<bool> g_mechActive{false};
+
+static void StopMechTrack() {
+    std::lock_guard<std::mutex> lk(g_mechMutex);
+    g_mech = {};
+    g_mechActive.store(false, std::memory_order_release);
+}
+
+static void StartMechTrack(int state) {
+    if (state != 3 && state != 4 && state != 5 && state != 6) {
+        StopMechTrack();
+        return;
+    }
+    void* body = nullptr;
+    float focus[3] = {};
+    {
+        std::lock_guard<std::mutex> lk(g_focusMutex);
+        body = g_lastFocusBody;
+        std::memcpy(focus, g_lastFocusPos, sizeof(focus));
+    }
+    if (!body || !p_BodyGetJointNum || !p_BodyGetJoint || !p_NewtonGetMatrix) {
+        StopMechTrack();
+        return;
+    }
+    if (p_BodyGetJointNum(body) <= 0) {
+        StopMechTrack();
+        return;
+    }
+    void* joint = p_BodyGetJoint(body, 0);
+    const void* rawNewton = *(const void* const*)((const uint8_t*)body + 0x290);
+    if (!joint || !rawNewton) {
+        StopMechTrack();
+        return;
+    }
+    bool handOk = false;
+    float hPos[3] = {}, hRot[9] = {1,0,0, 0,1,0, 0,0,1};
+    {
+        std::lock_guard<std::mutex> lk(g_liveHandMutex);
+        handOk = g_liveHandValid[1];
+        if (handOk) {
+            std::memcpy(hPos, g_liveHandPos[1], sizeof(hPos));
+            std::memcpy(hRot, g_liveHandRot[1], sizeof(hRot));
+        }
+    }
+    if (!handOk) {
+        StopMechTrack();
+        return;
+    }
+
+    // Verified Linux iPhysicsJoint offsets: +0xc8 GetPinDir(), +0xd4 GetPivotPoint()
+    const float* jPin   = (const float*)((const uint8_t*)joint + 0xc8);
+    const float* jPivot = (const float*)((const uint8_t*)joint + 0xd4);
+    float pin[3] = { jPin[0], jPin[1], jPin[2] };
+    float plen = std::sqrt(pin[0]*pin[0] + pin[1]*pin[1] + pin[2]*pin[2]);
+    if (!std::isfinite(plen) || plen < 1e-4f) {
+        StopMechTrack();
+        return;
+    }
+    pin[0] /= plen; pin[1] /= plen; pin[2] /= plen;
+
+    float bm[16] = {};
+    p_NewtonGetMatrix(rawNewton, bm);
+    float d[3] = { focus[0] - bm[12], focus[1] - bm[13], focus[2] - bm[14] };
+    float localA[3] = {
+        d[0]*bm[0] + d[1]*bm[1] + d[2]*bm[2],
+        d[0]*bm[4] + d[1]*bm[5] + d[2]*bm[6],
+        d[0]*bm[8] + d[1]*bm[9] + d[2]*bm[10]
+    };
+    float mass = 10.0f, ix = 0, iy = 0, iz = 0;
+    if (p_NewtonGetMass) p_NewtonGetMass(rawNewton, &mass, &ix, &iy, &iz);
+
+    MechTrack m{};
+    m.active    = true;
+    m.state     = state;
+    m.hand      = 1;
+    m.rawNewton = rawNewton;
+    m.pivot[0]  = jPivot[0]; m.pivot[1] = jPivot[1]; m.pivot[2] = jPivot[2];
+    m.pin[0]    = pin[0];    m.pin[1]   = pin[1];    m.pin[2]   = pin[2];
+    std::memcpy(m.focusPos, focus, sizeof(focus));
+    std::memcpy(m.localAnchor, localA, sizeof(localA));
+    std::memcpy(m.handStart, hPos, sizeof(hPos));
+    std::memcpy(m.prevHand, hPos, sizeof(hPos));
+    std::memcpy(m.prevRotRM, hRot, sizeof(hRot));
+    m.baseHandAlong = hPos[0]*pin[0] + hPos[1]*pin[1] + hPos[2]*pin[2];
+    m.baseBodyAlong = bm[12]*pin[0] + bm[13]*pin[1] + bm[14]*pin[2];
+    m.mass = (mass > 0.0f && std::isfinite(mass)) ? mass : 10.0f;
+
+    {
+        std::lock_guard<std::mutex> lk(g_mechMutex);
+        g_mech = m;
+    }
+    g_mechActive.store(true, std::memory_order_release);
+}
+
+static void LatchLastFocusGrab() {
+    void* body = nullptr;
+    char name[128] = {};
+    {
+        std::lock_guard<std::mutex> lk(g_focusMutex);
+        body = g_lastFocusBody;
+        std::memcpy(name, g_lastFocusName, sizeof(name));
+    }
+    if (!body) return;
+    const void* rawNewton = *(const void* const*)((const uint8_t*)body + 0x290);
+    if (!rawNewton) return;
+    vrphys::LatchGrabStateBody(body, rawNewton, name, 1);
+}
+
 static void d_PlayerChangeState(void* player, int state) {
     if (player) g_playerObj = player;
     int prev = g_playerState.exchange(state, std::memory_order_acq_rel);
     vrphys::SetGrabStateActive(state == 1);
+    if (state == 1 && !vrphys::IsHolding()) {
+        LatchLastFocusGrab();
+    }
+    if (state == 3 || state == 4 || state == 5 || state == 6) {
+        StartMechTrack(state);
+    } else if (prev == 3 || prev == 4 || prev == 5 || prev == 6) {
+        StopMechTrack();
+    }
     if (prev != state) {
         g_outlineEntity = nullptr;
         if (state == 8 || state == 10 || state == 18) {
@@ -1673,6 +1836,14 @@ static bool d_RunGlobalFunc(void* script, const void* objStr, const void* clsStr
                     std::strcmp(fn, "PSICONS") == 0) return false;
                 return g_xrOk && g_xr.Ready();
             }
+            if (std::strcmp(obj, "State_Interact_Grab") == 0 && std::strcmp(fn, "SetupGrab") == 0) {
+                bool ok = o_RunGlobalFunc(script, objStr, clsStr, fnStr);
+                if (g_xrOk && g_xr.Ready() && g_gameplayMode.load()) {
+                    vrphys::SetGrabStateActive(true);
+                    LatchLastFocusGrab();
+                }
+                return ok;
+            }
         }
     }
     return o_RunGlobalFunc(script, objStr, clsStr, fnStr);
@@ -1769,6 +1940,21 @@ static bool d_GetClosestEntity(const float* avStart, const float* avDir,
                     }
                     const char* ename = ent ? *(const char* const*)((const uint8_t*)ent + 0xb0) : nullptr;
                     vrphys::NoteFocusedEntityName(interactableHit ? ename : nullptr);
+                    if (interactableHit && body) {
+                        const float hitT = d + useBack;
+                        std::lock_guard<std::mutex> flk(g_focusMutex);
+                        g_lastFocusBody   = body;
+                        g_lastFocusEnt    = ent;
+                        g_lastFocusPos[0] = useStart[0] + dir[0] * hitT;
+                        g_lastFocusPos[1] = useStart[1] + dir[1] * hitT;
+                        g_lastFocusPos[2] = useStart[2] + dir[2] * hitT;
+                        if (ename && ename[0]) {
+                            std::strncpy(g_lastFocusName, ename, sizeof(g_lastFocusName) - 1);
+                            g_lastFocusName[sizeof(g_lastFocusName) - 1] = '\0';
+                        } else {
+                            g_lastFocusName[0] = '\0';
+                        }
+                    }
                 } else {
                     directTouch = false;
                     g_outlineEntity = nullptr;
@@ -1796,14 +1982,168 @@ static void d_InputHandlerUpdate(void* self, float dt) {
     o_InputHandlerUpdate(self, dt);
     if (g_xrOk && g_xr.Ready() && g_gameplayMode.load() &&
         p_BroadcastAnalog && p_gpBase && *p_gpBase) {
+        const int pState = g_playerState.load(std::memory_order_relaxed);
+        const bool mechOn = g_mechActive.load(std::memory_order_acquire) &&
+                            (pState == 3 || pState == 4 || pState == 5 || pState == 6);
         float mx = g_moveAnalogX.load(std::memory_order_relaxed);
         float my = g_moveAnalogY.load(std::memory_order_relaxed);
         if (std::fabs(mx) > 0.01f || std::fabs(my) > 0.01f) {
-            const float moveVec[3] = { mx, my, 0.0f };
+            // H57.55GE: tag VR locomotion in z=1.0 during physical mechanism states so
+            // PlayerState_Interact_RotateBase doesn't double-drive the door/lever from walk stick.
+            const float moveVec[3] = { mx, my, mechOn ? 1.0f : 0.0f };
             p_BroadcastAnalog(*p_gpBase, 1 /* eAnalogType_Move */, moveVec);
         }
+
+        // Physical 1:1 mechanism tracking at full logic rate (120Hz) for SwingDoor/Slide/Lever/Wheel
+        if (mechOn && p_NewtonGetMatrix && dt > 1e-4f) {
+            float hPos[3] = {}, hRot[9] = {1,0,0, 0,1,0, 0,0,1};
+            bool handOk = false;
+            {
+                std::lock_guard<std::mutex> hlk(g_liveHandMutex);
+                handOk = g_liveHandValid[1];
+                if (handOk) {
+                    std::memcpy(hPos, g_liveHandPos[1], sizeof(hPos));
+                    std::memcpy(hRot, g_liveHandRot[1], sizeof(hRot));
+                }
+            }
+            if (handOk) {
+                float pkt[3] = {};
+                bool sendPkt = false;
+                {
+                    std::lock_guard<std::mutex> mlk(g_mechMutex);
+                    if (g_mech.active && g_mech.state == pState && g_mech.rawNewton) {
+                        float bm[16] = {};
+                        p_NewtonGetMatrix(g_mech.rawNewton, bm);
+                        const float* pin   = g_mech.pin;
+                        const float* pivot = g_mech.pivot;
+                        const float stickX = g_mechStickX.load(std::memory_order_relaxed);
+                        const float stickY = g_mechStickY.load(std::memory_order_relaxed);
+                        const float hv[3]  = {
+                            (hPos[0] - g_mech.prevHand[0]) / dt,
+                            (hPos[1] - g_mech.prevHand[1]) / dt,
+                            (hPos[2] - g_mech.prevHand[2]) / dt
+                        };
+
+                        if (pState == 4) {
+                            // Slide / Drawer (Windows H57.55EA / H57.55ED: z = 5755.0f)
+                            const float actual   = bm[12]*pin[0] + bm[13]*pin[1] + bm[14]*pin[2];
+                            const float handAl   = hPos[0]*pin[0] + hPos[1]*pin[1] + hPos[2]*pin[2];
+                            const float targetAl = g_mech.baseBodyAlong + (handAl - g_mech.baseHandAlong);
+                            float speed = 18.0f * (targetAl - actual);
+                            if (std::fabs(stickY) > 0.25f) speed += stickY * 2.0f;
+                            speed = std::max(-8.0f, std::min(8.0f, speed));
+                            pkt[0] = speed; pkt[1] = 0.0f; pkt[2] = 5755.0f;
+                            sendPkt = true;
+                        } else {
+                            // Hinge mechanisms: SwingDoor (5), Lever (6), Wheel (3)
+                            const float* L = g_mech.localAnchor;
+                            const float cur[3] = {
+                                bm[0]*L[0] + bm[4]*L[1] + bm[8]*L[2]  + bm[12],
+                                bm[1]*L[0] + bm[5]*L[1] + bm[9]*L[2]  + bm[13],
+                                bm[2]*L[0] + bm[6]*L[1] + bm[10]*L[2] + bm[14]
+                            };
+                            const float des[3] = {
+                                g_mech.focusPos[0] + (hPos[0] - g_mech.handStart[0]),
+                                g_mech.focusPos[1] + (hPos[1] - g_mech.handStart[1]),
+                                g_mech.focusPos[2] + (hPos[2] - g_mech.handStart[2])
+                            };
+                            float rad[3] = { cur[0] - pivot[0], cur[1] - pivot[1], cur[2] - pivot[2] };
+                            float rAx = rad[0]*pin[0] + rad[1]*pin[1] + rad[2]*pin[2];
+                            rad[0] -= pin[0]*rAx; rad[1] -= pin[1]*rAx; rad[2] -= pin[2]*rAx;
+                            float radius = std::sqrt(rad[0]*rad[0] + rad[1]*rad[1] + rad[2]*rad[2]);
+
+                            float dRad[3] = { des[0] - pivot[0], des[1] - pivot[1], des[2] - pivot[2] };
+                            float dAx = dRad[0]*pin[0] + dRad[1]*pin[1] + dRad[2]*pin[2];
+                            dRad[0] -= pin[0]*dAx; dRad[1] -= pin[1]*dAx; dRad[2] -= pin[2]*dAx;
+                            float dRadius = std::sqrt(dRad[0]*dRad[0] + dRad[1]*dRad[1] + dRad[2]*dRad[2]);
+
+                            float angleErr = 0.0f, handOmega = 0.0f;
+                            if (radius > 0.025f && dRadius > 0.025f) {
+                                rad[0] /= radius; rad[1] /= radius; rad[2] /= radius;
+                                dRad[0] /= dRadius; dRad[1] /= dRadius; dRad[2] /= dRadius;
+                                const float cx = rad[1]*dRad[2] - rad[2]*dRad[1];
+                                const float cy = rad[2]*dRad[0] - rad[0]*dRad[2];
+                                const float cz = rad[0]*dRad[1] - rad[1]*dRad[0];
+                                const float pCos = rad[0]*dRad[0] + rad[1]*dRad[1] + rad[2]*dRad[2];
+                                const float pSin = pin[0]*cx + pin[1]*cy + pin[2]*cz;
+                                const float curA = std::atan2(pSin, pCos);
+                                if (!g_mech.baseAngleOk) {
+                                    g_mech.baseAngle = curA;
+                                    g_mech.baseAngleOk = true;
+                                } else {
+                                    constexpr float kPi = 3.14159265358979323846f;
+                                    angleErr = curA - g_mech.baseAngle;
+                                    while (angleErr >  kPi) angleErr -= 2.0f * kPi;
+                                    while (angleErr < -kPi) angleErr += 2.0f * kPi;
+                                }
+                                // Tangent = cross(pin, rad)
+                                float tx = pin[1]*rad[2] - pin[2]*rad[1];
+                                float ty = pin[2]*rad[0] - pin[0]*rad[2];
+                                float tz = pin[0]*rad[1] - pin[1]*rad[0];
+                                float tl = std::sqrt(tx*tx + ty*ty + tz*tz);
+                                if (tl > 1e-4f) {
+                                    tx /= tl; ty /= tl; tz /= tl;
+                                    handOmega = (hv[0]*tx + hv[1]*ty + hv[2]*tz) / radius;
+                                }
+                            }
+
+                            if (pState == 5) {
+                                // SwingDoor (Windows H57.55CE + H57.55GC light-leaf anti-jitter + S26GP z=5.0f)
+                                if (std::fabs(angleErr) < 0.0015f) angleErr = 0.0f;
+                                if (std::fabs(handOmega) < 0.02f)  handOmega = 0.0f;
+                                float omega = 24.0f * angleErr;
+                                if (g_mech.mass > 4.0f) omega += handOmega;
+                                if (std::fabs(stickX) > 0.25f) omega += stickX * 3.0f;
+                                if (std::fabs(stickY) > 0.25f) omega -= stickY * 3.0f;
+                                omega = std::max(-12.0f, std::min(12.0f, omega));
+                                pkt[0] = omega; pkt[1] = 0.0f; pkt[2] = 5.0f;
+                                sendPkt = true;
+                            } else if (pState == 6) {
+                                // Lever (Windows H57.56BD: signed hinge-space packet z=3.0f, y=1.0f)
+                                float step = angleErr * 0.35f;
+                                if (std::fabs(stickY) > 0.25f) step += stickY * 0.04f;
+                                if (std::fabs(step) < 0.003f) step = 0.0f;
+                                step = std::max(-0.06f, std::min(0.06f, step));
+                                float signedAdd = std::max(-0.20f, std::min(0.20f, step * 0.85f * (g_simRate120Active ? 2.0f : 1.0f)));
+                                pkt[0] = signedAdd; pkt[1] = 1.0f; pkt[2] = 3.0f;
+                                sendPkt = true;
+                            } else if (pState == 3) {
+                                // Wheel (Windows H57.56BR: direct wheel omega z=4.0f, orbit + wrist twist)
+                                float dR[9] = {};
+                                for (int r = 0; r < 3; ++r)
+                                    for (int c = 0; c < 3; ++c)
+                                        dR[r*3+c] = hRot[r*3+0]*g_mech.prevRotRM[c*3+0]
+                                                  + hRot[r*3+1]*g_mech.prevRotRM[c*3+1]
+                                                  + hRot[r*3+2]*g_mech.prevRotRM[c*3+2];
+                                const float wx = 0.5f * (dR[7] - dR[5]) / dt;
+                                const float wy = 0.5f * (dR[2] - dR[6]) / dt;
+                                const float wz = 0.5f * (dR[3] - dR[1]) / dt;
+                                const float wristOmega = wx*pin[0] + wy*pin[1] + wz*pin[2];
+                                const float orbitOmega = (radius >= 0.03f) ? (12.0f * angleErr) : 0.0f;
+                                float ww = 0.5f;
+                                if (radius <= 0.05f) ww = 1.0f;
+                                else if (radius >= 0.14f) ww = 0.0f;
+                                else ww = (0.14f - radius) / 0.09f;
+                                float omega = orbitOmega * (1.0f - ww) + wristOmega * ww;
+                                if (std::fabs(stickX) > 0.25f) omega += stickX * 2.5f;
+                                omega = std::max(-4.0f, std::min(4.0f, omega));
+                                pkt[0] = omega; pkt[1] = 0.0f; pkt[2] = 4.0f;
+                                sendPkt = true;
+                            }
+                        }
+
+                        std::memcpy(g_mech.prevHand, hPos, sizeof(hPos));
+                        std::memcpy(g_mech.prevRotRM, hRot, sizeof(hRot));
+                    }
+                }
+                if (sendPkt) {
+                    p_BroadcastAnalog(*p_gpBase, 0 /* eAnalogType_Look */, pkt);
+                }
+            }
+        }
+
         // Dispatch world-space 3D hand pull delta packet to PlayerState_Interact_Tear (state 7)
-        if (g_playerState.load(std::memory_order_relaxed) == 7) {
+        if (pState == 7) {
             float td[3] = {};
             bool have = false;
             {
@@ -2306,6 +2646,16 @@ static void d_RenderViewport(void* scene, void* viewport, float frameTime, uint3
                 g_handPalmValid = gripValid[1];
                 if (gripValid[1]) std::memcpy(g_handPalmPos, gripPos[1], sizeof(g_handPalmPos));
             }
+            {
+                std::lock_guard<std::mutex> lk(g_liveHandMutex);
+                for (int h = 0; h < 2; ++h) {
+                    g_liveHandValid[h] = gripValid[h];
+                    if (gripValid[h]) {
+                        std::memcpy(g_liveHandPos[h], gripPos[h], sizeof(g_liveHandPos[h]));
+                        std::memcpy(g_liveHandRot[h], gripRot[h], sizeof(g_liveHandRot[h]));
+                    }
+                }
+            }
             const bool grabHeld[2] = {
                 (in.gripL > 0.45f) || (in.triggerL > 0.45f),
                 (in.triggerR > 0.35f) || (in.gripR > 0.45f)
@@ -2351,7 +2701,8 @@ static void d_RenderViewport(void* scene, void* viewport, float frameTime, uint3
                     ih[h].localPos[2] = in.handPose[h].position.z;
                     std::memcpy(ih[h].worldPos, gripPos[h], sizeof(ih[h].worldPos));
                     std::memcpy(ih[h].worldRotRM, gripRot[h], sizeof(ih[h].worldRotRM));
-                    ih[h].grip = (h == 0) ? in.gripL : in.gripR;
+                    ih[h].grip    = (h == 0) ? in.gripL    : in.gripR;
+                    ih[h].trigger = (h == 0) ? in.triggerL : in.triggerR;
                 }
                 float headLocal[3] = {
                     0.5f * (g_xr.View(0).pose.position.x + g_xr.View(1).pose.position.x),
@@ -2671,6 +3022,10 @@ static void InstallEngineHooks() {
     p_MeshIsVisible     = (PFN_MeshIsVisible)dlsym(RTLD_DEFAULT, "_ZN3hpl11cMeshEntity9IsVisibleEv");
     p_GetLightLevel     = (PFN_GetLightLevel)dlsym(RTLD_DEFAULT, "_ZN18cGlobalScriptFuncs18GetLightLevelAtPosERKN3hpl8cVector3IfEEPNS0_6iLightEf");
     p_AddEdgeGlow       = (PFN_AddEdgeGlow)dlsym(RTLD_DEFAULT, "_ZN17cLuxEffectHandler17AddEdgeGlowObjectEP10iLuxEntityRKN3hpl6cColorEfff");
+    p_BodyGetJointNum   = (PFN_BodyGetJointNum)dlsym(RTLD_DEFAULT, "_ZN3hpl12iPhysicsBody11GetJointNumEv");
+    p_BodyGetJoint      = (PFN_BodyGetJoint)dlsym(RTLD_DEFAULT, "_ZN3hpl12iPhysicsBody8GetJointEi");
+    p_NewtonGetMatrix   = (PFN_NewtonGetMatrix)dlsym(RTLD_DEFAULT, "NewtonBodyGetMatrix");
+    p_NewtonGetMass     = (PFN_NewtonGetMass)dlsym(RTLD_DEFAULT, "NewtonBodyGetMassMatrix");
     vrphys::InstallHooks(Log);
     vrhud::InstallHooks(Log);
     {
@@ -2690,6 +3045,13 @@ static void InstallEngineHooks() {
         cb.onMapTransition = [](bool entering) {
             if (!entering) {
                 g_outlineEntity = nullptr;
+                StopMechTrack();
+                {
+                    std::lock_guard<std::mutex> flk(g_focusMutex);
+                    g_lastFocusBody = nullptr;
+                    g_lastFocusEnt  = nullptr;
+                    g_lastFocusName[0] = '\0';
+                }
                 vrhud::ResetWorldRefs();
                 vrinv::ResetMapState("MapDestroy");
             } else {
@@ -3235,6 +3597,10 @@ static void UpdateControllerInput() {
 
         // Only use mouse-delta cursor fallback in terminals if 3D hand-laser aiming is disabled/untracked.
         const bool termStickFallback = inTerminal && (!g_handAimEnabled || !in.handValid[1]);
+        const bool directMech = g_mechActive.load(std::memory_order_acquire) &&
+                                (pState == 3 || pState == 4 || pState == 5 || pState == 6);
+        g_mechStickX.store(directMech ? rawTurnX : 0.0f, std::memory_order_relaxed);
+        g_mechStickY.store(directMech ? rawTurnY : 0.0f, std::memory_order_relaxed);
         if (constrainedDrag && in.handValid[1]) {
             const float hx = in.handPose[1].position.x;
             const float hy = in.handPose[1].position.y;
@@ -3254,30 +3620,31 @@ static void UpdateControllerInput() {
                     g_tearPullDelta[1] += wdy;
                     g_tearPullDelta[2] += wdz;
                     g_tearPullValid = true;
-                }
-                // Project hand motion into the HMD's horizontal yaw frame.
-                float hYaw = 0.0f;
-                const xrs::EyeView& ev0 = g_xr.View(0);
-                if (ev0.valid) {
-                    const float qx = ev0.pose.orientation.x, qy = ev0.pose.orientation.y;
-                    const float qz = ev0.pose.orientation.z, qw = ev0.pose.orientation.w;
-                    hYaw = std::atan2(2.0f * (qw * qy + qx * qz),
-                                      1.0f - 2.0f * (qy * qy + qx * qx));
-                }
-                const float cy = std::cos(hYaw), sy = std::sin(hYaw);
-                const float dRight =  cy * dpx - sy * dpz;
-                const float dFwd   = -sy * dpx - cy * dpz;
-                const float dUp    =  dpy;
+                } else if (!directMech) {
+                    // Fallback mouse-delta drag only when no HPL3 joint frame is bound.
+                    float hYaw = 0.0f;
+                    const xrs::EyeView& ev0 = g_xr.View(0);
+                    if (ev0.valid) {
+                        const float qx = ev0.pose.orientation.x, qy = ev0.pose.orientation.y;
+                        const float qz = ev0.pose.orientation.z, qw = ev0.pose.orientation.w;
+                        hYaw = std::atan2(2.0f * (qw * qy + qx * qz),
+                                          1.0f - 2.0f * (qy * qy + qx * qx));
+                    }
+                    const float cy = std::cos(hYaw), sy = std::sin(hYaw);
+                    const float dRight =  cy * dpx - sy * dpz;
+                    const float dFwd   = -sy * dpx - cy * dpz;
+                    const float dUp    =  dpy;
 
-                constexpr float kPxPerMeter = 420.0f;
-                s_handDragAccumX += dRight * kPxPerMeter;
-                s_handDragAccumY += -(dFwd + dUp) * kPxPerMeter;
-                int hrx = std::max(-28, std::min(28, (int)s_handDragAccumX));
-                int hry = std::max(-28, std::min(28, (int)s_handDragAccumY));
-                s_handDragAccumX -= (float)hrx;
-                s_handDragAccumY -= (float)hry;
-                rx += hrx;
-                ry += hry;
+                    constexpr float kPxPerMeter = 420.0f;
+                    s_handDragAccumX += dRight * kPxPerMeter;
+                    s_handDragAccumY += -(dFwd + dUp) * kPxPerMeter;
+                    int hrx = std::max(-28, std::min(28, (int)s_handDragAccumX));
+                    int hry = std::max(-28, std::min(28, (int)s_handDragAccumY));
+                    s_handDragAccumX -= (float)hrx;
+                    s_handDragAccumY -= (float)hry;
+                    rx += hrx;
+                    ry += hry;
+                }
             }
             s_prevDragPos[0] = hx;
             s_prevDragPos[1] = hy;
@@ -3327,7 +3694,7 @@ static void UpdateControllerInput() {
                 }
             }
             g_turnAccumX = 0.0f;
-        } else if ((!inTerminal || termStickFallback) && !(freeTurnState && g_turnMode == 3)) {
+        } else if (!directMech && (!inTerminal || termStickFallback) && !(freeTurnState && g_turnMode == 3)) {
             if (std::fabs(stickX) > 0.16f) {
                 g_turnAccumX += stickX * xSpeed;
                 int tx = (int)g_turnAccumX;
@@ -3365,7 +3732,23 @@ static void UpdateControllerInput() {
         const bool crouchBtn = (g_bindMap[4] != 4) ? roleDown(4) : crouchStick;
         bool termTouchDown = false;
         if (inTerminal) vrinteract::GetTerminalTouchState(nullptr, &termTouchDown);
-        syncBtn(g_ctrlPrev.lmb, (in.triggerR > 0.50f) || (inTerminal && (jumpBtn || termTouchDown)), SDL_BUTTON_LEFT);
+        // Right Grip outside shoulder slots & terminals also drives eAction_Interact so both
+        // Trigger and Grip grab props, doors, levers, and tools naturally.
+        bool rightHandInShoulder = false;
+        if (in.handValid[1] && g_xr.View(0).valid && g_xr.View(1).valid) {
+            float hp[3] = {
+                0.5f * (g_xr.View(0).pose.position.x + g_xr.View(1).pose.position.x),
+                0.5f * (g_xr.View(0).pose.position.y + g_xr.View(1).pose.position.y),
+                0.5f * (g_xr.View(0).pose.position.z + g_xr.View(1).pose.position.z)
+            };
+            float rh[3] = { in.handPose[1].position.x, in.handPose[1].position.y, in.handPose[1].position.z };
+            float ty = 0.0f;
+            vrcomfort::GetTorsoYaw(&ty);
+            rightHandInShoulder = vrcomfort::InShoulderSlot(0, hp, ty, rh, g_worldScale) ||
+                                  vrcomfort::InShoulderSlot(1, hp, ty, rh, g_worldScale);
+        }
+        const bool gripInteract = !inTerminal && !rightHandInShoulder && (in.gripR > 0.55f);
+        syncBtn(g_ctrlPrev.lmb, (in.triggerR > 0.50f) || gripInteract || (inTerminal && (jumpBtn || termTouchDown)), SDL_BUTTON_LEFT);
         syncBtn(g_ctrlPrev.rmb, (in.triggerL > 0.50f) || (modalBack && runBack), SDL_BUTTON_RIGHT);
         syncKey(g_ctrlPrev.shift, (in.gripL > 0.50f) || sprintStick || s_dtRun || (!modalBack && g_bindMap[1] != 1 && runBack), SDL_SCANCODE_LSHIFT, SDLK_LSHIFT);
         syncKey(g_ctrlPrev.keyE,  in.gripR > 0.50f, SDL_SCANCODE_E, SDLK_e);

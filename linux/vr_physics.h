@@ -39,6 +39,10 @@ bool IsBodyHeld(const void* rawNewton);
 // Force-latch a specific loose Newton body into `hand` (0=L, 1=R) for phone/holster retrieval.
 bool ForceLatchBody(int hand, const void* rawNewton, const float handPos[3],
                     const float handRotRM[9], const char* itemName);
+// Immediately latch SOMA's active ePlayerState_Grab body (from SetupGrab / d_GetClosestEntity)
+// so Windows PlayerState_Interact_Grab.hps (which skips AddForce/AddTorque in VR) tracks 6DOF.
+bool LatchGrabStateBody(void* bodyWrapper, const void* rawNewton,
+                        const char* itemName, int preferredHand);
 void ReleaseBody(const void* rawNewton);
 void ReleaseHand(int hand);
 
