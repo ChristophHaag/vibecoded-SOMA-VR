@@ -876,24 +876,36 @@ static void d_LoadResDirs(void* resources, const void* fileStr, bool addMain, bo
     // Non-destructively overlay all SOMA-VR runtime assets (core shaders, scripts,
     // entities, graphics, and campaign map overrides) in memory via cFileSearcher::AddFile
     // without modifying SOMA's Steam installation directory.
+    // Canonicalize paths first: cFileSearcher::AddFile records the input directory length
+    // before cPlatform::GetFullFilePath (realpath) collapses ".."/symlinks, which causes
+    // cString::SubW to throw std::out_of_range on duplicate filenames (e.g. lab_env.dds).
     static const char* kOverlaySubdirs[] = { "core", "script", "entities", "graphics", "maps" };
     int added = 0;
     std::error_code ec;
+    std::filesystem::path assetRoot = std::filesystem::canonical(assetDir, ec);
+    if (ec) {
+        ec.clear();
+        assetRoot = std::filesystem::weakly_canonical(assetDir, ec);
+        if (ec) { ec.clear(); assetRoot = assetDir; }
+    }
     for (const char* sub : kOverlaySubdirs) {
-        std::filesystem::path dir = std::filesystem::path(assetDir) / sub;
-        if (!std::filesystem::is_directory(dir, ec)) continue;
+        std::filesystem::path dir = assetRoot / sub;
+        if (!std::filesystem::is_directory(dir, ec)) { ec.clear(); continue; }
         for (auto it = std::filesystem::recursive_directory_iterator(dir, ec);
              !ec && it != std::filesystem::recursive_directory_iterator(); it.increment(ec)) {
-            if (!it->is_regular_file(ec)) continue;
-            std::string full = it->path().string();
+            if (!it->is_regular_file(ec)) { ec.clear(); continue; }
+            std::filesystem::path canon = std::filesystem::canonical(it->path(), ec);
+            if (ec) { ec.clear(); canon = it->path(); }
+            std::string full = canon.string();
             if (full.size() >= 1020) continue;
             CowStringBuf<wchar_t, 1024> ws(full.c_str());
             p_FileSearcherAdd(fs, ws.stdStrPtr(), false, true);
             ++added;
         }
+        ec.clear();
     }
     if (added > 0) {
-        Log("Mounted %d non-destructive runtime overlay files from %s", added, assetDir);
+        Log("Mounted %d non-destructive runtime overlay files from %s", added, assetRoot.c_str());
     }
 }
 
