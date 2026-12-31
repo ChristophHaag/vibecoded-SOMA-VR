@@ -1093,49 +1093,78 @@ void Tick(const HandSample hands[2], const float headWorldPos[3], float dt) {
     const float touchDist = 0.028f * scale;
     const float rearmDist = 0.065f * scale;
 
-    std::lock_guard<std::mutex> lk(g_stateMutex);
     // 1) Registered physical rocker/push buttons (Prop_Button / Prop_MovingButton -> VRROCKERY)
-    for (int i = 0; i < g_rockerCount; ++i) {
-        RockerEntry& r = g_rockers[i];
-        if (!r.used || !r.active || !r.owner || !r.mainWrap || !r.mainRaw) continue;
-        // Validate live entity active flag and wrapper->raw back-pointer.
-        if (*(const uint8_t*)((const uint8_t*)r.owner + boff::kEntActive) == 0) continue;
-        if (RawFromWrapper(r.mainWrap) != r.mainRaw) { r.used = false; continue; }
+    // Snapshot touching candidates under g_stateMutex, then invoke SOMA's CanInteract/OnInteract
+    // completely OUTSIDE the lock: AngelScript callbacks routinely emit VRROCKERY/VRTERM tokens
+    // on the same thread, which would self-deadlock if g_stateMutex were still held.
+    struct RockerCandidate {
+        int   idx;
+        int   hand;
+        void* owner;
+        void* mainWrap;
+        float center[3];
+    };
+    RockerCandidate cands[16]{};
+    int candCount = 0;
+    {
+        std::lock_guard<std::mutex> lk(g_stateMutex);
+        for (int i = 0; i < g_rockerCount; ++i) {
+            RockerEntry& r = g_rockers[i];
+            if (!r.used || !r.active || !r.owner || !r.mainWrap || !r.mainRaw) continue;
+            // Validate live entity active flag and wrapper->raw back-pointer.
+            if (*(const uint8_t*)((const uint8_t*)r.owner + boff::kEntActive) == 0) continue;
+            if (RawFromWrapper(r.mainWrap) != r.mainRaw) { r.used = false; continue; }
 
-        if (r.blocked) {
-            bool allClear = true;
-            for (int h = 0; h < 2; ++h) {
-                if (!hands[h].valid) continue;
-                float dTip  = DistPointToBodyAABB(r.mainRaw, hands[h].tipPos, nullptr);
-                float dPalm = DistPointToBodyAABB(r.mainRaw, hands[h].palmPos, nullptr);
-                if (std::min(dTip, dPalm) < rearmDist) { allClear = false; break; }
-            }
-            if (allClear) { r.blocked = false; r.handMask = 0; }
-            continue;
-        }
-
-        if (p_EntInteractDis && p_EntInteractDis(r.owner)) continue;
-        for (int h = 0; h < 2; ++h) {
-            if (!hands[h].valid || hands[h].holding) continue;
-            float center[3] = {};
-            float dTip  = DistPointToBodyAABB(r.mainRaw, hands[h].tipPos, center);
-            float dPalm = DistPointToBodyAABB(r.mainRaw, hands[h].palmPos, nullptr);
-            if (std::min(dTip, dPalm) <= touchDist) {
-                if (p_EntCanInteract && !p_EntCanInteract(r.owner, 0, r.mainWrap)) continue;
-                r.blocked = true;
-                r.handMask = (1u << h);
-                if (p_EntOnInteract) {
-                    CowStr<4> empty("");
-                    bool ok = p_EntOnInteract(r.owner, 0, r.mainWrap, center, empty.stdStrPtr());
-                    if (ok && g_cb.pulseHaptic) g_cb.pulseHaptic(h, 0.35f, 0.030f);
-                    if (g_log && g_rockerHitLogs < 16) {
-                        ++g_rockerHitLogs;
-                        const char* ename = *(const char* const*)((const uint8_t*)r.owner + boff::kEntName);
-                        g_log("VR rocker touch #%u: hand=%d prop='%s' ok=%d",
-                              g_rockerHitLogs, h, ename ? ename : "?", ok ? 1 : 0);
-                    }
+            if (r.blocked) {
+                bool allClear = true;
+                for (int h = 0; h < 2; ++h) {
+                    if (!hands[h].valid) continue;
+                    float dTip  = DistPointToBodyAABB(r.mainRaw, hands[h].tipPos, nullptr);
+                    float dPalm = DistPointToBodyAABB(r.mainRaw, hands[h].palmPos, nullptr);
+                    if (std::min(dTip, dPalm) < rearmDist) { allClear = false; break; }
                 }
-                break;
+                if (allClear) { r.blocked = false; r.handMask = 0; }
+                continue;
+            }
+
+            for (int h = 0; h < 2; ++h) {
+                if (!hands[h].valid || hands[h].holding) continue;
+                float center[3] = {};
+                float dTip  = DistPointToBodyAABB(r.mainRaw, hands[h].tipPos, center);
+                float dPalm = DistPointToBodyAABB(r.mainRaw, hands[h].palmPos, nullptr);
+                if (std::min(dTip, dPalm) <= touchDist) {
+                    if (candCount < 16) {
+                        cands[candCount++] = { i, h, r.owner, r.mainWrap, { center[0], center[1], center[2] } };
+                    }
+                    break;
+                }
+            }
+        }
+    }
+
+    for (int ci = 0; ci < candCount; ++ci) {
+        const auto& c = cands[ci];
+        if (p_EntInteractDis && p_EntInteractDis(c.owner)) continue;
+        if (p_EntCanInteract && !p_EntCanInteract(c.owner, 0, c.mainWrap)) continue;
+        {
+            std::lock_guard<std::mutex> lk(g_stateMutex);
+            if (c.idx < g_rockerCount && g_rockers[c.idx].used && g_rockers[c.idx].owner == c.owner) {
+                if (g_rockers[c.idx].blocked) continue;
+                g_rockers[c.idx].blocked  = true;
+                g_rockers[c.idx].handMask = (1u << c.hand);
+            } else {
+                continue;
+            }
+        }
+        if (p_EntOnInteract) {
+            CowStr<4> empty("");
+            bool ok = p_EntOnInteract(c.owner, 0, c.mainWrap, c.center, empty.stdStrPtr());
+            if (ok && g_cb.pulseHaptic) g_cb.pulseHaptic(c.hand, 0.35f, 0.030f);
+            if (g_log && g_rockerHitLogs < 16) {
+                ++g_rockerHitLogs;
+                const char* ename = *(const char* const*)((const uint8_t*)c.owner + boff::kEntName);
+                g_log("VR rocker touch #%u: hand=%d prop='%s' ok=%d",
+                      g_rockerHitLogs, c.hand, ename ? ename : "?", ok ? 1 : 0);
             }
         }
     }
@@ -1515,8 +1544,31 @@ bool HandleToken(void* script, const char* obj, const char* cls, const char* fn,
     }
 
     if (std::strcmp(obj, "VRPHONEX") == 0) {
-        std::lock_guard<std::mutex> lk(g_stateMutex);
         if (!fn || !fn[0]) { *outResult = false; return true; }
+        if (fn[0] == 'R') {
+            const void* phoneRaw = nullptr;
+            HandSample rhs{};
+            {
+                std::lock_guard<std::mutex> lk(g_stateMutex);
+                if (!g_phoneActive || !g_phoneRaw || !g_lastHands[1].valid) { *outResult = false; return true; }
+                g_phoneLeaseFrames = 0;
+                phoneRaw = g_phoneRaw;
+                rhs = g_lastHands[1];
+            }
+            if (!g_cb.forceLatchBody) { *outResult = false; return true; }
+            bool ok = g_cb.forceLatchBody(1, phoneRaw, rhs.palmPos, rhs.palmRotRM, "Phone");
+            if (ok) {
+                {
+                    std::lock_guard<std::mutex> lk(g_stateMutex);
+                    g_phoneRequest = false; g_phonePending = false;
+                    g_phoneTapArmed[0] = g_phoneTapArmed[1] = false;
+                }
+                if (g_cb.pulseHaptic) g_cb.pulseHaptic(1, 0.45f, 0.04f);
+            }
+            *outResult = ok;
+            return true;
+        }
+        std::lock_guard<std::mutex> lk(g_stateMutex);
         if (fn[0] == 'E') {
             g_phoneActive = g_phonePending = g_phoneRequest = g_phoneCapture = false;
             g_phoneAnswered = g_phoneGripArmed = false;
@@ -1547,16 +1599,6 @@ bool HandleToken(void* script, const char* obj, const char* cls, const char* fn,
             if (g_phoneTap == want) { g_phoneTap = 0; *outResult = true; }
             else *outResult = false;
             return true;
-        }
-        if (fn[0] == 'R') {
-            if (!g_phoneRaw || !g_lastHands[1].valid || !g_cb.forceLatchBody) { *outResult = false; return true; }
-            bool ok = g_cb.forceLatchBody(1, g_phoneRaw, g_lastHands[1].palmPos, g_lastHands[1].palmRotRM, "Phone");
-            if (ok) {
-                g_phoneRequest = false; g_phonePending = false;
-                g_phoneTapArmed[0] = g_phoneTapArmed[1] = false;
-                if (g_cb.pulseHaptic) g_cb.pulseHaptic(1, 0.45f, 0.04f);
-            }
-            *outResult = ok; return true;
         }
         *outResult = true;
         return true;
