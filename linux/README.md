@@ -29,17 +29,16 @@ This produces `linux/libhpl3vr.so` (and `linux/libphonon.so` for binaural HRTF a
 
 ## Run
 
-Use the helper launch script:
+Use the helper launch script (supply `SOMA_DIR` if SOMA is not in the default `$HOME/.local/share/Steam` or `$HOME/.steam/steam` library):
 
 ```bash
-./linux/run_soma_vr.sh
+SOMA_DIR=/path/to/SOMA ./linux/run_soma_vr.sh
 ```
 
 Or run manually from your SOMA install directory:
 
 ```bash
 cd /path/to/SOMA
-XR_RUNTIME_JSON=/path/to/openxr_runtime.json \
 HPL3VR_ASSETS_DIR=/path/to/SOMA-VR/runtime \
 LD_PRELOAD=/path/to/SOMA-VR/linux/libhpl3vr.so \
   ./Soma_NoSteam.bin.x86_64
@@ -49,9 +48,9 @@ LD_PRELOAD=/path/to/SOMA-VR/linux/libhpl3vr.so \
 
 | Variable | Default | Description |
 |---|---|---|
-| `SOMA_DIR` | `/mnt/ssd4tb/haagch/SteamLibrary/steamapps/common/SOMA` | SOMA installation directory (`run_soma_vr.sh`) |
+| `SOMA_DIR` | *(auto-detects default Steam dir, else required)* | SOMA installation directory (`run_soma_vr.sh`) |
 | `SOMA_BIN` | `./Soma_NoSteam.bin.x86_64` | Binary to launch (`./Soma.bin.x86_64` for Steam build) |
-| `XR_RUNTIME_JSON` | `/home/chris/.local/share/Steam/steamapps/common/SteamVR/steamxr_linux64.json` | Active OpenXR runtime manifest |
+| `XR_RUNTIME_JSON` | *(system/user active OpenXR runtime)* | Optional override path to an OpenXR runtime manifest |
 | `HPL3VR_ASSETS_DIR` | `<repo>/runtime` | Directory containing `hand_*.skin`, `hands_human_skin.dds`, `defaults/hpl3vr_hand_calibration.ini` |
 | `HPL3VR_LOG` | `/tmp/hpl3vr_linux.log` | Mod diagnostic log path |
 | `HPL3VR_TURN_MODE` | `1` | `0` = smooth turn, `1` = snap 30° (default), `2` = snap 45°, `3` = off (matches Windows `TurnMode`) |
